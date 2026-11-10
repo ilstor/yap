@@ -12,6 +12,7 @@ use yap::history;
 use yap::model::{Auth, Body, BodyLang, Collection, Environment, Header, RequestDef};
 use yap::fmt;
 use yap::fmt::truncate;
+use yap::import;
 use yap::output::{self, Palette};
 use yap::store::{Store, StoreError, slugify};
 
@@ -54,6 +55,8 @@ pub(crate) enum Command {
     Edit(EditArgs),
     /// Delete a request, or a whole collection.
     Rm(RmArgs),
+    /// Import a Postman v2.x collection (and its variables).
+    Import(ImportArgs),
     /// Manage environments (variables resolved at send time).
     Env {
         #[command(subcommand)]
@@ -377,6 +380,18 @@ pub(crate) struct RmArgs {
 }
 
 #[derive(Args)]
+pub(crate) struct ImportArgs {
+    /// path to a Postman collection JSON, or - to read standard input
+    file: String,
+    /// name for the imported collection (defaults to the one in the file)
+    #[arg(short = 'c', long)]
+    collection: Option<String>,
+    /// name for the environment its variables become
+    #[arg(long)]
+    env: Option<String>,
+}
+
+#[derive(Args)]
 pub(crate) struct HistoryArgs {
     #[arg(short = 'n', long, default_value = "20")]
     limit: usize,
@@ -445,33 +460,68 @@ impl Ctx {
     }
 
     /// Resolve a user-supplied target to (collection, request index).
+    /// Every collection the given request name resolves to, in scope if one
+    /// was supplied.
+    fn candidates(
+        &self,
+        name: &str,
+        scope: Option<&str>,
+    ) -> Result<Vec<(Collection, String, usize)>> {
+        let collections: Vec<Collection> = match scope {
+            Some(scope) => vec![self.load_collection(scope)?],
+            None => self.store.list_collections()?,
+        };
+        Ok(collections
+            .into_iter()
+            .filter_map(|collection| {
+                let index = collection.find_index(name)?;
+                let slug = slugify(&collection.name);
+                Some((collection, slug, index))
+            })
+            .collect())
+    }
+
+    /// Resolve whatever the user typed to (collection, request index).
+    ///
+    /// A request name may itself contain a slash — imported folder paths come
+    /// out as "admin / ping" — so the literal name is tried first and only
+    /// then is `collection/request` considered.
     fn find_target(
         &self,
         target: &str,
         scope: Option<&str>,
     ) -> Result<(Collection, String, usize)> {
-        let (collection_hint, request_ref) = match target.split_once('/') {
-            Some((collection, request)) => (Some(collection), request),
-            None => (scope, target),
-        };
-
-        if let Some(collection_name) = collection_hint {
-            let collection = self.load_collection(collection_name)?;
-            let slug = slugify(&collection.name);
-            let index = collection
-                .find_index(request_ref)
-                .ok_or_else(|| anyhow::anyhow!("{}", not_found(&collection, request_ref)))?;
+        let matches = self.candidates(target, scope)?;
+        if matches.len() == 1 {
+            let (collection, slug, index) = matches.into_iter().next().unwrap();
             return Ok((collection, slug, index));
         }
+        if matches.len() > 1 {
+            let names: Vec<String> = matches
+                .iter()
+                .map(|(c, _, i)| format!("{}/{}", c.name, c.requests[*i].name))
+                .collect();
+            bail!(
+                "`{target}` matches {} collections, be specific: {}",
+                matches.len(),
+                names.join(", ")
+            );
+        }
 
-        let mut matches = Vec::new();
-        for collection in self.store.list_collections()? {
-            if let Some(index) = collection.find_index(request_ref) {
-                matches.push((slugify(&collection.name), collection, index));
+        if let Some((collection_name, request_name)) = target.split_once('/') {
+            let scoped = self.candidates(request_name, Some(collection_name))?;
+            if scoped.len() == 1 {
+                let (collection, slug, index) = scoped.into_iter().next().unwrap();
+                return Ok((collection, slug, index));
             }
         }
-        match matches.len() {
-            0 => {
+
+        match scope {
+            Some(scope) => {
+                let collection = self.load_collection(scope)?;
+                bail!("{}", not_found(&collection, target));
+            }
+            None => {
                 let mut known = Vec::new();
                 for c in self.store.list_collections()? {
                     for r in &c.requests {
@@ -481,24 +531,7 @@ impl Ctx {
                 if known.is_empty() {
                     bail!("no stored requests. Add one with `yap new \"name\" <url>`");
                 }
-                bail!(
-                    "no request `{target}`. Known requests: {}",
-                    known.join(", ")
-                );
-            }
-            1 => {
-                let (slug, collection, index) = matches.remove(0);
-                Ok((collection, slug, index))
-            }
-            n => {
-                let names: Vec<String> = matches
-                    .iter()
-                    .map(|(_, c, i)| format!("{}/{}", c.name, c.requests[*i].name))
-                    .collect();
-                bail!(
-                    "`{target}` matches {n} collections, be specific: {}",
-                    names.join(", ")
-                );
+                bail!("no request `{target}`. Known requests: {}", known.join(", "));
             }
         }
     }
@@ -654,6 +687,53 @@ impl Ctx {
                 bail!("give a request to delete, or `--collection <name>` to drop a whole one")
             }
         }
+        Ok(())
+    }
+
+    fn cmd_import(&self, args: ImportArgs) -> Result<()> {
+        let text = import::read_source(&args.file)?;
+        let mut report = import::parse(&text)?;
+        ensure!(
+            !report.collection.requests.is_empty(),
+            "no requests in that file. {}",
+            report.warnings.join("; ")
+        );
+
+        let name = args.collection.unwrap_or_else(|| std::mem::take(&mut report.collection.name));
+        let slug = slugify(&name);
+        ensure!(
+            !self.store.collection_path(&slug).is_file(),
+            "collection `{name}` already exists. Import into a different one with `-c <name>`."
+        );
+        report.collection.name = name.clone();
+        self.store.save_collection(&report.collection)?;
+        println!(
+            "imported {} requests into `{name}`",
+            report.collection.requests.len()
+        );
+
+        if let Some(mut env) = report.environment.filter(|e| !e.variables.is_empty()) {
+            let env_name = args.env.unwrap_or_else(|| std::mem::take(&mut env.name));
+            let existed = self.store.env_path(&slugify(&env_name)).is_file();
+            env.name = env_name.clone();
+            self.store.save_env(&env)?;
+            let count = env.variables.len();
+            println!(
+                "{} environment `{env_name}` with {} variable{} ({count} usable in requests as {{{{name}}}})",
+                if existed { "replaced" } else { "created" },
+                count,
+                if count == 1 { "" } else { "s" },
+            );
+        }
+
+        for warning in report.warnings {
+            println!("{}", self.palette.dim(&format!("note: {warning}")));
+        }
+        println!(
+            "{}",
+            self.palette
+                .dim(&format!("see them with: yap list -c {name}"))
+        );
         Ok(())
     }
 
@@ -965,6 +1045,7 @@ impl Cli {
             Command::Show(args) => ctx.cmd_show(args).map(|_| ExitCode::SUCCESS),
             Command::Edit(args) => ctx.cmd_edit(args).map(|_| ExitCode::SUCCESS),
             Command::Rm(args) => ctx.cmd_rm(args).map(|_| ExitCode::SUCCESS),
+            Command::Import(args) => ctx.cmd_import(args).map(|_| ExitCode::SUCCESS),
             Command::Env { command } => ctx.cmd_env(command).map(|_| ExitCode::SUCCESS),
             Command::History(args) => ctx.cmd_history(args).map(|_| ExitCode::SUCCESS),
             Command::ClearHistory => {
@@ -1158,6 +1239,31 @@ mod tests {
 
         let err = ctx.find_target("missing", None).unwrap_err();
         assert!(err.to_string().contains("Known requests"));
+    }
+
+    #[test]
+    fn a_literal_name_wins_over_the_collection_form() {
+        let (ctx, _dir) = ctx();
+        let mut imported = Collection::new("Imported API");
+        imported
+            .requests
+            .push(RequestDef::new("admin / ping", "POST", "https://x/ping"));
+        ctx.store.save_collection(&imported).unwrap();
+
+        // names may contain '/', which is also the collection separator:
+        // the literal name is tried first
+        let (collection, _, index) = ctx.find_target("admin / ping", None).unwrap();
+        assert_eq!(collection.requests[index].name, "admin / ping");
+
+        let (collection, _, _) = ctx
+            .find_target("imported-api/admin / ping", None)
+            .unwrap();
+        assert_eq!(collection.name, "Imported API");
+
+        let (collection, _, _) = ctx
+            .find_target("admin / ping", Some("Imported API"))
+            .unwrap();
+        assert_eq!(collection.name, "Imported API");
     }
 
     #[test]

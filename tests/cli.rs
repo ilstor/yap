@@ -25,13 +25,25 @@ impl Scratch {
         Scratch { dir }
     }
 
-    fn run(&self, args: &[&str]) -> assert_cmd::assert::Assert {
+    fn command(&self) -> Command {
         let mut cmd = Command::cargo_bin("yap").unwrap();
         cmd.current_dir(&self.dir)
             .env("YAP_HOME", &self.dir)
             .env_remove("YAP_ENV")
-            .env("NO_COLOR", "1")
-            .args(std::iter::once("--no-color").chain(args.iter().copied()));
+            .env("NO_COLOR", "1");
+        cmd.arg("--no-color");
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> assert_cmd::assert::Assert {
+        let mut cmd = self.command();
+        cmd.args(args);
+        cmd.assert()
+    }
+
+    fn run_stdin(&self, args: &[&str], input: &str) -> assert_cmd::assert::Assert {
+        let mut cmd = self.command();
+        cmd.args(args).write_stdin(input);
         cmd.assert()
     }
 
@@ -342,4 +354,83 @@ fn a_body_that_does_not_parse_is_rejected_before_sending() {
         ])
         .code(1);
     assert!(err(&bad).contains("marked as JSON but does not parse"));
+}
+
+const POSTMAN_COLLECTION: &str = r#"{
+  "info": { "name": "Imported API", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json" },
+  "variable": [ { "key": "base_url", "value": "http://127.0.0.1:1" } ],
+  "item": [
+    {
+      "name": "health",
+      "request": { "method": "GET", "url": "{{base_url}}/health", "header": [ { "key": "Accept", "value": "application/json" } ] }
+    },
+    {
+      "name": "admin",
+      "item": [
+        { "name": "ping", "request": { "method": "POST", "url": "{{base_url}}/admin/ping", "body": { "mode": "raw", "raw": "{}", "options": { "raw": { "language": "json" } } } } }
+      ]
+    }
+  ]
+}"#;
+
+#[test]
+fn importing_a_postman_collection_leaves_working_requests_behind() {
+    let scratch = Scratch::new();
+    let file = scratch.dir.join("collection.json");
+    std::fs::write(&file, POSTMAN_COLLECTION).unwrap();
+
+    let text = out(&scratch.ok(&["import", file.to_str().unwrap()]));
+    assert!(text.contains("imported 2 requests into `Imported API`"), "{text}");
+    assert!(text.contains("created environment `Imported API (imported)` with 1 variable"), "{text}");
+    assert!(text.contains("note: 1 request came from a folder"), "{text}");
+
+    let listed = out(&scratch.ok(&["list", "-c", "Imported API"]));
+    assert!(listed.contains("admin / ping"), "{listed}");
+
+    // the imported request is usable straight away: variables resolve, body and
+    // headers survive the round trip through yap's own format
+    let dry = out(&scratch.ok(&[
+        "run",
+        "admin / ping",
+        "-c",
+        "Imported API",
+        "-e",
+        "Imported API (imported)",
+        "--dry-run",
+    ]));
+    assert!(dry.contains("POST http://127.0.0.1:1/admin/ping"), "{dry}");
+    assert!(dry.contains("Content-Type: application/json"), "{dry}");
+    assert!(dry.contains("-- body --"), "{dry}");
+
+    let shown = out(&scratch.ok(&["show", "health", "-c", "Imported API"]));
+    assert!(shown.contains("\"url\": \"{{base_url}}/health\""));
+    assert!(shown.contains("\"value\": \"application/json\""));
+
+    let again = scratch.fail(&["import", file.to_str().unwrap()]);
+    assert!(err(&again).contains("already exists"), "{}", err(&again));
+}
+
+#[test]
+fn a_collection_can_be_piped_in() {
+    let scratch = Scratch::new();
+    let text = out(&scratch.run_stdin(
+        &["import", "-", "-c", "from-stdin", "--env", "stdin-env"],
+        POSTMAN_COLLECTION,
+    ));
+    assert!(text.contains("imported 2 requests into `from-stdin`"), "{text}");
+    assert!(text.contains("created environment `stdin-env`"), "{text}");
+    assert!(out(&scratch.ok(&["list"])).contains("from-stdin  2 requests"));
+}
+
+#[test]
+fn a_file_that_is_not_a_collection_says_so() {
+    let scratch = Scratch::new();
+    let file = scratch.dir.join("bad.json");
+    std::fs::write(&file, "{ not json").unwrap();
+    let bad = scratch.run(&["import", file.to_str().unwrap()]).code(1);
+    assert!(err(&bad).contains("not valid JSON"), "{}", err(&bad));
+
+    std::fs::write(&file, r#"{"info": {"name": "empty"}}"#).unwrap();
+    let empty = scratch.run(&["import", file.to_str().unwrap()]).code(1);
+    assert!(err(&empty).contains("no requests in that file"), "{}", err(&empty));
 }

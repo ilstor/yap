@@ -44,6 +44,7 @@ compiler for aws-lc-sys).
 | `yap rm <request>` | delete a request; `rm -c <name>` deletes a collection |
 | `yap run <request>` | send it |
 | `yap run <url>` | send an ad-hoc URL without storing it |
+| `yap import <file>` | bring in a Postman v2.x collection and its variables (`-` reads stdin) |
 | `yap env new/set/unset/rm/list/show` | manage variables |
 | `yap history` / `yap clear-history` | recent responses |
 
@@ -68,6 +69,28 @@ collection can be left out; if it is not, yap says which collections match.
 The same flags that create a request (`-m`, `-H`, `-q`, `-d`, `--bearer`,
 `--basic`, `--api-key`, `--timeout`, `--no-redirect`) can be passed to `run`
 to override a stored request for one send without saving the change.
+
+## Importing from Postman
+
+```sh
+yap import postman_collection.json                 # or: cat x.json | yap import -
+```
+
+Requests, headers, bodies (raw/JSON/urlencoded), bearer/basic/api-key auth and
+collection variables all come across, and collection-level auth is inherited by
+requests that do not set their own. Two things are flattened rather than
+dropped: folders become part of the request name (`admin / ping`), and
+collection variables become an environment named `<collection> (imported)`.
+
+Anything yap cannot represent is stated rather than silently lost — scripts,
+saved responses, disabled headers and query parameters, aws-sigv4/OAuth auth,
+`file`/`graphql` bodies:
+
+```
+note: 3 requests came from folders and were flattened into one collection
+note: 1 pre-request/test script dropped, yap has no script runner
+note: unsupported auth dropped (add it back with --bearer/--basic/--api-key): awsv4 (in signed)
+```
 
 ## Variables
 

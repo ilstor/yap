@@ -11,6 +11,7 @@
 pub mod engine;
 pub mod fmt;
 pub mod history;
+pub mod import;
 pub mod model;
 pub mod output;
 pub mod store;
