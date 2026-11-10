@@ -61,6 +61,8 @@ impl Store {
         }
     }
 
+    /// Used by tests to point a `Store` at a scratch directory.
+    #[cfg(test)]
     pub fn at(root: impl AsRef<Path>) -> Store {
         Store {
             root: root.as_ref().to_path_buf(),
@@ -93,10 +95,6 @@ impl Store {
 
     pub fn collection_path(&self, slug: &str) -> PathBuf {
         self.collections_dir().join(format!("{slug}.json"))
-    }
-
-    pub fn collection_exists(&self, slug: &str) -> bool {
-        self.collection_path(slug).is_file()
     }
 
     pub fn list_collections(&self) -> Result<Vec<Collection>> {
@@ -296,8 +294,11 @@ mod tests {
         store.ensure_layout().unwrap();
 
         let mut c = Collection::new("My API");
-        c.requests
-            .push(RequestDef::new("list users", "GET", "https://example.com/users"));
+        c.requests.push(RequestDef::new(
+            "list users",
+            "GET",
+            "https://example.com/users",
+        ));
         let path = store.save_collection(&c).unwrap();
         assert!(path.ends_with("my-api.json"));
 
@@ -347,7 +348,10 @@ mod tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"))
             .collect();
-        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
         assert_eq!(store.load_env("dev").unwrap().get("token"), Some("abc"));
     }
 }

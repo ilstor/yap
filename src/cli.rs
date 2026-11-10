@@ -1,0 +1,1201 @@
+//! Command line surface. Every command is a thin wrapper over store + engine:
+//! find the thing, change it, write it back, or send it.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Result, bail, ensure};
+use clap::{Args, Parser, Subcommand};
+
+use crate::engine;
+use crate::history;
+use crate::model::{Auth, Body, BodyLang, Collection, Environment, Header, RequestDef};
+use crate::output::{self, Palette};
+use crate::store::{Store, StoreError, slugify};
+
+const DEFAULT_COLLECTION: &str = "default";
+
+const AFTER_HELP: &str = "examples:
+  yap new \"list users\" https://api.example.com/users -H \"Accept: application/json\"
+  yap env new dev && yap env set dev base_url https://staging.example.com
+  yap edit \"list users\" -u \"{{base_url}}/users\" -q page=2
+  yap run \"list users\" -e dev                 # send it
+  yap run \"list users\" -e dev --dry-run       # show what would be sent
+  yap run https://example.com -X POST -d '{\"hi\":true}'   # send without saving
+  yap history";
+
+#[derive(Parser)]
+#[command(
+    name = "yap",
+    version,
+    about = "A small Postman-like HTTP client: save requests, resolve environments, send them.",
+    after_help = AFTER_HELP
+)]
+pub(crate) struct Cli {
+    #[arg(long = "no-color", global = true, help = "never colour the output")]
+    pub no_color: bool,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Command {
+    /// Add a request to a collection.
+    New(NewArgs),
+    /// Send a stored request, or an ad-hoc URL.
+    Run(RunArgs),
+    /// List collections, or the requests inside one.
+    List(ListArgs),
+    /// Print a stored request.
+    Show(ShowArgs),
+    /// Change a stored request.
+    Edit(EditArgs),
+    /// Delete a request, or a whole collection.
+    Rm(RmArgs),
+    /// Manage environments (variables resolved at send time).
+    Env {
+        #[command(subcommand)]
+        command: EnvCommand,
+    },
+    /// Show recent responses.
+    History(HistoryArgs),
+    /// Delete the response log.
+    #[command(name = "clear-history")]
+    ClearHistory,
+}
+
+// ---- argument groups -------------------------------------------------------
+
+#[derive(Args)]
+pub(crate) struct ScopeArgs {
+    /// collection to look in
+    #[arg(short = 'c', long)]
+    collection: Option<String>,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, PartialEq)]
+enum BodyLangArg {
+    Text,
+    Json,
+    Form,
+}
+
+impl From<BodyLangArg> for BodyLang {
+    fn from(value: BodyLangArg) -> BodyLang {
+        match value {
+            BodyLangArg::Text => BodyLang::Text,
+            BodyLangArg::Json => BodyLang::Json,
+            BodyLangArg::Form => BodyLang::Form,
+        }
+    }
+}
+
+/// The editable shape of a request. Shared by `new` and `edit`, and applied as
+/// an in-memory override by `run`.
+#[derive(Args, Default, PartialEq)]
+pub(crate) struct RequestSpec {
+    #[arg(short = 'm', long, help = "HTTP method (defaults to GET)")]
+    method: Option<String>,
+    #[arg(
+        short = 'H',
+        long = "header",
+        help = "add a header, e.g. -H \"Accept: application/json\""
+    )]
+    headers: Vec<String>,
+    #[arg(
+        short = 'q',
+        long = "query",
+        help = "add a query parameter, e.g. -q page=2"
+    )]
+    query: Vec<String>,
+    #[arg(long = "remove-header")]
+    remove_headers: Vec<String>,
+    #[arg(long = "remove-query")]
+    remove_query: Vec<String>,
+    #[arg(short = 'd', long, help = "request body")]
+    body: Option<String>,
+    #[arg(long = "body-file", help = "read the body from a file")]
+    body_file: Option<PathBuf>,
+    #[arg(long = "body-lang")]
+    body_lang: Option<BodyLangArg>,
+    #[arg(long = "clear-body")]
+    clear_body: bool,
+    #[arg(long)]
+    bearer: Option<String>,
+    #[arg(long, help = "basic auth as user:password")]
+    basic: Option<String>,
+    #[arg(long = "api-key", help = "api key as name=value")]
+    api_key: Option<String>,
+    #[arg(long = "api-key-query", help = "put --api-key in the query string")]
+    api_key_query: bool,
+    #[arg(long = "no-auth")]
+    no_auth: bool,
+    #[arg(long, help = "request timeout in ms; 0 disables it")]
+    timeout: Option<u64>,
+    #[arg(long = "no-redirect")]
+    no_redirect: bool,
+    #[arg(long)]
+    rename: Option<String>,
+}
+
+impl RequestSpec {
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    fn auth_count(&self) -> usize {
+        [
+            self.bearer.is_some(),
+            self.basic.is_some(),
+            self.api_key.is_some(),
+            self.no_auth,
+        ]
+        .iter()
+        .filter(|set| **set)
+        .count()
+    }
+
+    fn apply(&self, req: &mut RequestDef) -> Result<()> {
+        ensure!(
+            self.auth_count() <= 1,
+            "choose at most one of --bearer, --basic, --api-key, --no-auth"
+        );
+
+        if let Some(name) = &self.rename {
+            req.name = name.clone();
+        }
+        if let Some(method) = &self.method {
+            req.method = normalize_method(method);
+        }
+
+        for raw in &self.headers {
+            req.headers.push(parse_header(raw)?);
+        }
+        for name in &self.remove_headers {
+            let before = req.headers.len();
+            req.headers.retain(|h| !h.name.eq_ignore_ascii_case(name));
+            ensure!(
+                req.headers.len() < before,
+                "no header named `{name}` on `{}`",
+                req.name
+            );
+        }
+
+        for raw in &self.query {
+            req.query.push(parse_query_param(raw)?);
+        }
+        for name in &self.remove_query {
+            req.query.retain(|(k, _)| k != name);
+        }
+
+        if self.clear_body {
+            req.body = None;
+        } else if let Some(body) = &self.body {
+            req.body = Some(Body {
+                lang: self
+                    .body_lang
+                    .map(Into::into)
+                    .unwrap_or(req.body.as_ref().map(|b| b.lang).unwrap_or(BodyLang::Text)),
+                content: body.clone(),
+            });
+        } else if let Some(path) = &self.body_file {
+            let content = std::fs::read_to_string(path)
+                .map_err(|e| anyhow::anyhow!("could not read body file {}: {e}", path.display()))?;
+            req.body = Some(Body {
+                lang: self.body_lang.map(Into::into).unwrap_or_else(|| {
+                    default_lang_for(path)
+                        .unwrap_or(req.body.as_ref().map(|b| b.lang).unwrap_or(BodyLang::Text))
+                }),
+                content,
+            });
+        } else if let Some(lang) = self.body_lang {
+            if let Some(body) = req.body.as_mut() {
+                body.lang = lang.into();
+            }
+        }
+
+        if self.no_auth {
+            req.auth = Auth::None;
+        } else if let Some(token) = &self.bearer {
+            req.auth = Auth::Bearer {
+                token: token.clone(),
+            };
+        } else if let Some(pair) = &self.basic {
+            let (username, password) = split_pair(pair, ':')
+                .ok_or_else(|| anyhow::anyhow!("--basic expects `user:password`, got `{pair}`"))?;
+            req.auth = Auth::Basic {
+                username: username.to_string(),
+                password: password.to_string(),
+            };
+        } else if let Some(pair) = &self.api_key {
+            let (key, value) = split_pair(pair, '=')
+                .ok_or_else(|| anyhow::anyhow!("--api-key expects `name=value`, got `{pair}`"))?;
+            req.auth = Auth::ApiKey {
+                key: key.to_string(),
+                value: value.to_string(),
+                location: if self.api_key_query {
+                    crate::model::AuthLocation::Query
+                } else {
+                    crate::model::AuthLocation::Header
+                },
+            };
+        }
+
+        if let Some(timeout) = self.timeout {
+            req.timeout_ms = timeout;
+        }
+        if self.no_redirect {
+            req.follow_redirects = false;
+        }
+        Ok(())
+    }
+}
+
+fn default_lang_for(path: &Path) -> Option<BodyLang> {
+    match path.extension().and_then(|e| e.to_str())? {
+        "json" => Some(BodyLang::Json),
+        "form" | "urlencoded" => Some(BodyLang::Form),
+        _ => None,
+    }
+}
+
+fn normalize_method(input: &str) -> String {
+    const KNOWN: [&str; 9] = [
+        "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT",
+    ];
+    let trimmed = input.trim();
+    match KNOWN.iter().find(|m| m.eq_ignore_ascii_case(trimmed)) {
+        Some(known) => (*known).to_string(),
+        None => trimmed.to_string(),
+    }
+}
+
+fn parse_header(raw: &str) -> Result<Header> {
+    let Some((name, value)) = raw.split_once(':') else {
+        bail!("expected a header as `Name: value`, got `{raw}`");
+    };
+    let name = name.trim();
+    ensure!(!name.is_empty(), "header name is empty in `{raw}`");
+    ensure!(
+        name.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
+        "`{name}` is not a valid header name"
+    );
+    Ok(Header {
+        name: name.to_string(),
+        value: value.trim().to_string(),
+    })
+}
+
+fn parse_query_param(raw: &str) -> Result<(String, String)> {
+    let (key, value) = split_pair(raw, '=')
+        .ok_or_else(|| anyhow::anyhow!("expected a query parameter as `key=value`, got `{raw}`"))?;
+    Ok((key.to_string(), value.to_string()))
+}
+
+/// Split on the first separator only: values routinely contain `:` and `=`.
+fn split_pair(raw: &str, sep: char) -> Option<(&str, &str)> {
+    let (a, b) = raw.split_once(sep)?;
+    if a.trim().is_empty() {
+        return None;
+    }
+    Some((a.trim(), b))
+}
+
+// ---- commands --------------------------------------------------------------
+
+#[derive(Args)]
+pub(crate) struct NewArgs {
+    /// name for the request, e.g. "list users"
+    name: String,
+    /// URL, may contain {{variables}}
+    url: String,
+    #[command(flatten)]
+    scope: ScopeArgs,
+    #[command(flatten)]
+    spec: RequestSpec,
+}
+
+#[derive(Args)]
+pub(crate) struct RunArgs {
+    /// request name, `collection/request`, or a URL to send without saving
+    target: String,
+    #[command(flatten)]
+    scope: ScopeArgs,
+    /// environment to resolve variables from (or set YAP_ENV)
+    #[arg(short = 'e', long)]
+    env: Option<String>,
+    #[arg(long, help = "print the resolved request and stop")]
+    dry_run: bool,
+    #[arg(short = 'i', long = "include-headers", help = "show response headers")]
+    include_headers: bool,
+    #[arg(long, help = "print the response record as JSON")]
+    json: bool,
+    #[arg(short = 'Q', long, help = "status line only, no body")]
+    quiet: bool,
+    #[arg(long, help = "write the raw response body to a file")]
+    out: Option<PathBuf>,
+    #[arg(long = "no-history")]
+    no_history: bool,
+    #[arg(long = "check-status", help = "exit non-zero for 4xx/5xx responses")]
+    check_status: bool,
+    #[command(flatten)]
+    spec: RequestSpec,
+}
+
+#[derive(Args)]
+pub(crate) struct ListArgs {
+    #[command(flatten)]
+    scope: ScopeArgs,
+}
+
+#[derive(Args)]
+pub(crate) struct ShowArgs {
+    target: String,
+    #[command(flatten)]
+    scope: ScopeArgs,
+}
+
+#[derive(Args)]
+pub(crate) struct EditArgs {
+    target: String,
+    #[command(flatten)]
+    scope: ScopeArgs,
+    #[command(flatten)]
+    spec: RequestSpec,
+}
+
+#[derive(Args)]
+pub(crate) struct RmArgs {
+    /// request to delete
+    target: Option<String>,
+    /// delete this collection (with no target: the whole collection)
+    #[arg(short = 'c', long)]
+    collection: Option<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct HistoryArgs {
+    #[arg(short = 'n', long, default_value = "20")]
+    limit: usize,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum EnvCommand {
+    /// Create an empty environment.
+    New { name: String },
+    /// Set a variable.
+    Set {
+        name: String,
+        key: String,
+        value: String,
+    },
+    /// Remove a variable.
+    Unset { name: String, key: String },
+    /// Delete an environment.
+    #[command(name = "rm")]
+    Rm { name: String },
+    /// List environments.
+    List,
+    /// Show one environment.
+    Show { name: String },
+}
+
+// ---- execution -------------------------------------------------------------
+
+pub struct Ctx {
+    store: Store,
+    palette: Palette,
+}
+
+impl Ctx {
+    pub fn new(no_color: bool) -> Result<Ctx> {
+        let store = Store::resolve()?;
+        store.ensure_layout()?;
+        Ok(Ctx {
+            store,
+            palette: Palette::new(if no_color { Some(false) } else { None }),
+        })
+    }
+
+    // -- lookups --
+
+    fn load_collection(&self, name: &str) -> Result<Collection> {
+        let slug = slugify(name);
+        match self.store.load_collection(&slug) {
+            Ok(collection) => Ok(collection),
+            Err(StoreError::CollectionNotFound { .. }) => {
+                let known: Vec<String> = self
+                    .store
+                    .list_collections()?
+                    .into_iter()
+                    .map(|c| c.name)
+                    .collect();
+                if known.is_empty() {
+                    bail!("no collections yet. Create one with `yap new \"name\" <url> -c {name}`");
+                }
+                bail!("no collection `{name}`. Existing: {}", known.join(", "));
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Resolve a user-supplied target to (collection, request index).
+    fn find_target(
+        &self,
+        target: &str,
+        scope: Option<&str>,
+    ) -> Result<(Collection, String, usize)> {
+        let (collection_hint, request_ref) = match target.split_once('/') {
+            Some((collection, request)) => (Some(collection), request),
+            None => (scope, target),
+        };
+
+        if let Some(collection_name) = collection_hint {
+            let collection = self.load_collection(collection_name)?;
+            let slug = slugify(&collection.name);
+            let index = collection
+                .find_index(request_ref)
+                .ok_or_else(|| anyhow::anyhow!("{}", not_found(&collection, request_ref)))?;
+            return Ok((collection, slug, index));
+        }
+
+        let mut matches = Vec::new();
+        for collection in self.store.list_collections()? {
+            if let Some(index) = collection.find_index(request_ref) {
+                matches.push((slugify(&collection.name), collection, index));
+            }
+        }
+        match matches.len() {
+            0 => {
+                let mut known = Vec::new();
+                for c in self.store.list_collections()? {
+                    for r in &c.requests {
+                        known.push(format!("{}/{}", c.name, r.name));
+                    }
+                }
+                if known.is_empty() {
+                    bail!("no stored requests. Add one with `yap new \"name\" <url>`");
+                }
+                bail!(
+                    "no request `{target}`. Known requests: {}",
+                    known.join(", ")
+                );
+            }
+            1 => {
+                let (slug, collection, index) = matches.remove(0);
+                Ok((collection, slug, index))
+            }
+            n => {
+                let names: Vec<String> = matches
+                    .iter()
+                    .map(|(_, c, i)| format!("{}/{}", c.name, c.requests[*i].name))
+                    .collect();
+                bail!(
+                    "`{target}` matches {n} collections, be specific: {}",
+                    names.join(", ")
+                );
+            }
+        }
+    }
+
+    fn load_env(&self, name: Option<&str>) -> Result<Environment> {
+        let from_env = std::env::var("YAP_ENV").ok().filter(|s| !s.is_empty());
+        let name = name.filter(|s| !s.is_empty()).or(from_env.as_deref());
+        let Some(name) = name else {
+            return Ok(Environment::default());
+        };
+        let slug = slugify(name);
+        match self.store.load_env(&slug) {
+            Ok(env) => Ok(env),
+            Err(StoreError::EnvironmentNotFound { .. }) => {
+                let known: Vec<String> = self
+                    .store
+                    .list_envs()?
+                    .into_iter()
+                    .map(|e| e.name)
+                    .collect();
+                if known.is_empty() {
+                    bail!("no environment `{name}`. Create one with `yap env new {name}`");
+                }
+                bail!("no environment `{name}`. Existing: {}", known.join(", "));
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    // -- commands --
+
+    fn cmd_new(&self, args: NewArgs) -> Result<()> {
+        let collection_name = args
+            .scope
+            .collection
+            .as_deref()
+            .unwrap_or(DEFAULT_COLLECTION);
+        let slug = slugify(collection_name);
+        let mut collection = match self.store.load_collection(&slug) {
+            Ok(c) => c,
+            Err(StoreError::CollectionNotFound { .. }) => Collection::new(collection_name),
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            collection.find_index(&args.name).is_none(),
+            "`{}` already has a request named `{}`. Use `yap edit` or pick another name.",
+            collection.name,
+            args.name
+        );
+
+        let mut request = RequestDef::new(&args.name, "GET", &args.url);
+        args.spec.apply(&mut request)?;
+        collection.requests.push(request);
+
+        let path = self.store.save_collection(&collection)?;
+        let request_name = args.name.clone();
+        println!(
+            "added `{request_name}` to `{}` ({})",
+            collection.name,
+            path.display()
+        );
+        println!(
+            "{}",
+            self.palette.dim(&format!(
+                "run it with: yap run \"{collection_name}/{request_name}\""
+            ))
+        );
+        Ok(())
+    }
+
+    fn cmd_list(&self, args: ListArgs) -> Result<()> {
+        match args.scope.collection {
+            None => {
+                let collections = self.store.list_collections()?;
+                if collections.is_empty() {
+                    println!(
+                        "no collections yet. Create one with `yap new \"name\" <url>`, data lives in {}",
+                        self.store.root().display()
+                    );
+                    return Ok(());
+                }
+                for collection in collections {
+                    let count = collection.requests.len();
+                    println!(
+                        "{}  {}",
+                        collection.name,
+                        self.palette.dim(&format!(
+                            "{count} request{}",
+                            if count == 1 { "" } else { "s" }
+                        ))
+                    );
+                }
+                Ok(())
+            }
+            Some(name) => {
+                let collection = self.load_collection(&name)?;
+                println!("{}", collection.name);
+                if collection.requests.is_empty() {
+                    println!("{}", self.palette.dim("(empty)"));
+                    return Ok(());
+                }
+                for request in &collection.requests {
+                    println!(
+                        "{:<7} {:<32} {}",
+                        request.method,
+                        truncate(&request.name, 32),
+                        self.palette
+                            .dim(&format!("{}{}", request.url, auth_note(&request.auth)))
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn cmd_show(&self, args: ShowArgs) -> Result<()> {
+        let (collection, _slug, index) =
+            self.find_target(&args.target, args.scope.collection.as_deref())?;
+        let text = serde_json::to_string_pretty(&collection.requests[index])?;
+        println!("{text}");
+        Ok(())
+    }
+
+    fn cmd_edit(&self, args: EditArgs) -> Result<()> {
+        ensure!(
+            !args.spec.is_empty(),
+            "nothing to change. Pass a flag like `-u <url>` or `-H \"Name: value\"`."
+        );
+        let (mut collection, _slug, index) =
+            self.find_target(&args.target, args.scope.collection.as_deref())?;
+        let before = collection.requests[index].clone();
+        args.spec.apply(&mut collection.requests[index])?;
+        self.store.save_collection(&collection)?;
+        print_diff(&self.palette, &before, &collection.requests[index]);
+        Ok(())
+    }
+
+    fn cmd_rm(&self, args: RmArgs) -> Result<()> {
+        match (&args.target, &args.collection) {
+            (None, Some(collection_name)) => {
+                let deleted = self.store.delete_collection(&slugify(collection_name))?;
+                ensure!(deleted, "no collection `{collection_name}`");
+                println!("deleted collection `{collection_name}`");
+            }
+            (Some(target), _) => {
+                let (mut collection, _slug, index) =
+                    self.find_target(target, args.collection.as_deref())?;
+                let removed = collection.requests.remove(index);
+                self.store.save_collection(&collection)?;
+                println!("deleted `{}` from `{}`", removed.name, collection.name);
+            }
+            (None, None) => {
+                bail!("give a request to delete, or `--collection <name>` to drop a whole one")
+            }
+        }
+        Ok(())
+    }
+
+    fn cmd_env(&self, command: EnvCommand) -> Result<()> {
+        match command {
+            EnvCommand::New { name } => {
+                let slug = slugify(&name);
+                ensure!(
+                    !self.store.env_path(&slug).is_file(),
+                    "environment `{name}` already exists"
+                );
+                self.store.save_env(&Environment::new(&name))?;
+                println!("created environment `{name}`");
+            }
+            EnvCommand::Set { name, key, value } => {
+                let mut env = self.load_existing_env(&name)?;
+                env.set(&key, &value);
+                self.store.save_env(&env)?;
+                println!("{name}.{key} = {value}");
+            }
+            EnvCommand::Unset { name, key } => {
+                let mut env = self.load_existing_env(&name)?;
+                let before = env.variables.len();
+                env.variables.retain(|(k, _)| k != &key);
+                ensure!(
+                    env.variables.len() < before,
+                    "no variable `{key}` in `{name}`"
+                );
+                self.store.save_env(&env)?;
+                println!("removed {name}.{key}");
+            }
+            EnvCommand::Rm { name } => {
+                let deleted = self.store.delete_env(&slugify(&name))?;
+                ensure!(deleted, "no environment `{name}`");
+                println!("deleted environment `{name}`");
+            }
+            EnvCommand::List => {
+                let envs = self.store.list_envs()?;
+                if envs.is_empty() {
+                    println!("no environments. Create one with `yap env new dev`");
+                    return Ok(());
+                }
+                for env in envs {
+                    println!(
+                        "{}  {}",
+                        env.name,
+                        self.palette
+                            .dim(&format!("{} variables", env.variables.len()))
+                    );
+                }
+            }
+            EnvCommand::Show { name } => {
+                let env = self.load_existing_env(&name)?;
+                println!("{}", serde_json::to_string_pretty(&env)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn load_existing_env(&self, name: &str) -> Result<Environment> {
+        let slug = slugify(name);
+        match self.store.load_env(&slug) {
+            Ok(env) => Ok(env),
+            Err(StoreError::EnvironmentNotFound { .. }) => {
+                bail!("no environment `{name}`. Create it with `yap env new {name}`")
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn cmd_history(&self, args: HistoryArgs) -> Result<()> {
+        let entries = history::read(&self.store, args.limit)?;
+        if entries.is_empty() {
+            println!("no history yet. Send something with `yap run <request>`.");
+            return Ok(());
+        }
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&entries)?);
+            return Ok(());
+        }
+        for record in entries {
+            println!(
+                "{}  {:>3} {:<6} {:>7} {:>8}  {}",
+                record.timestamp,
+                record.status,
+                record.method,
+                format!("{} ms", record.elapsed_ms),
+                output::human_size(record.size_bytes),
+                record.url,
+            );
+        }
+        Ok(())
+    }
+
+    fn cmd_run(&self, args: RunArgs) -> Result<ExitCode> {
+        let ad_hoc = looks_like_url(&args.target);
+        let (request, source) = if ad_hoc {
+            let mut request = RequestDef::new("ad-hoc", "GET", &args.target);
+            args.spec.apply(&mut request)?;
+            (request, "ad-hoc".to_string())
+        } else {
+            let (collection, _slug, index) =
+                self.find_target(&args.target, args.scope.collection.as_deref())?;
+            let mut request = collection.requests[index].clone();
+            // flags on `run` override the stored request without saving it
+            args.spec.apply(&mut request)?;
+            let source = format!("{}/{}", collection.name, request.name);
+            (request, source)
+        };
+
+        let env = self.load_env(args.env.as_deref())?;
+        let prepared = engine::prepare(&request, &env)?;
+
+        if args.dry_run {
+            output::print_prepared(&self.palette, &prepared);
+            return Ok(ExitCode::SUCCESS);
+        }
+
+        let executed = engine::send(&prepared, &source).map_err(send_failure)?;
+        let record = &executed.record;
+
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(record)?);
+        } else {
+            if !args.quiet {
+                output::print_sent_note(&self.palette, &prepared, &source);
+            }
+            println!("{}", output::summary_line(&self.palette, record));
+            output::print_redirect_note(&self.palette, record);
+            if args.include_headers {
+                println!("{}", self.palette.dim("-- response headers --"));
+                output::print_headers(&self.palette, record);
+            }
+            if !args.quiet {
+                println!("{}", self.palette.dim("-- response body --"));
+                output::print_body(&self.palette, record);
+            }
+        }
+
+        if let Some(path) = &args.out {
+            std::fs::write(path, &executed.bytes)
+                .map_err(|e| anyhow::anyhow!("could not write {}: {e}", path.display()))?;
+            println!(
+                "{}",
+                self.palette.dim(&format!(
+                    "wrote {} bytes to {}",
+                    executed.bytes.len(),
+                    path.display()
+                ))
+            );
+        }
+
+        if !args.no_history {
+            history::append(&self.store, record)?;
+        }
+
+        let failed = !is_success(record.status);
+        if args.check_status && failed {
+            return Ok(ExitCode::from(1));
+        }
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+fn is_success(status: u16) -> bool {
+    (200..=299).contains(&status)
+}
+
+/// A transport failure should say what went wrong in order, not dump a client
+/// backtrace.
+fn send_failure(err: engine::SendError) -> anyhow::Error {
+    match err {
+        engine::SendError::Request(e) => {
+            let mut chain = vec![e.to_string()];
+            let mut source: Option<&(dyn std::error::Error + 'static)> =
+                std::error::Error::source(&e);
+            while let Some(s) = source {
+                chain.push(s.to_string());
+                source = s.source();
+            }
+            anyhow::anyhow!("request failed: {}", chain.join(": "))
+        }
+        other => other.into(),
+    }
+}
+
+fn looks_like_url(target: &str) -> bool {
+    target.starts_with("http://") || target.starts_with("https://")
+}
+
+fn not_found(collection: &Collection, needle: &str) -> String {
+    let known: Vec<String> = collection
+        .requests
+        .iter()
+        .map(|r| format!("\"{}/{}\"", collection.name, r.name))
+        .collect();
+    if known.is_empty() {
+        format!("`{}` is empty. Add one with `yap new`.", collection.name)
+    } else {
+        format!(
+            "no request `{needle}` in `{}`. Known: {}",
+            collection.name,
+            known.join(", ")
+        )
+    }
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let cut: String = text.chars().take(max.saturating_sub(1)).collect();
+        format!("{cut}…")
+    }
+}
+
+fn auth_note(auth: &Auth) -> String {
+    match auth {
+        Auth::None => String::new(),
+        Auth::Bearer { .. } => "   [bearer]".to_string(),
+        Auth::Basic { username, .. } => format!("   [basic:{username}]"),
+        Auth::ApiKey { key, .. } => format!("   [apikey:{key}]"),
+    }
+}
+
+/// `edit` prints only what changed, which is what you want to check.
+fn print_diff(palette: &Palette, before: &RequestDef, after: &RequestDef) {
+    let mut changes: Vec<String> = Vec::new();
+    let mut diff = |label: &str, a: &str, b: &str| {
+        if a != b {
+            changes.push(format!("{} {} → {}", label, a, b));
+        }
+    };
+    diff("name", &before.name, &after.name);
+    diff("method", &before.method, &after.method);
+    diff("url", &before.url, &after.url);
+    diff(
+        "timeout",
+        &before.timeout_ms.to_string(),
+        &after.timeout_ms.to_string(),
+    );
+    if before.follow_redirects != after.follow_redirects {
+        changes.push(format!(
+            "redirects {}",
+            if after.follow_redirects { "on" } else { "off" }
+        ));
+    }
+    if before.body != after.body {
+        match &after.body {
+            None => changes.push("body removed".to_string()),
+            Some(b) => {
+                changes.push(format!("body ({:?}): {}", b.lang, truncate(&b.content, 80)));
+            }
+        }
+    }
+    if before.auth != after.auth {
+        changes.push(format!("auth {}", auth_note(&after.auth).trim()));
+    }
+    let added: Vec<&Header> = after
+        .headers
+        .iter()
+        .filter(|h| {
+            !before
+                .headers
+                .iter()
+                .any(|b| b.name == h.name && b.value == h.value)
+        })
+        .collect();
+    let removed: Vec<&Header> = before
+        .headers
+        .iter()
+        .filter(|h| {
+            !after
+                .headers
+                .iter()
+                .any(|a| a.name == h.name && a.value == h.value)
+        })
+        .collect();
+    for h in removed {
+        changes.push(format!("- {}:", h.name));
+    }
+    for h in added {
+        changes.push(format!("+ {}: {}", h.name, h.value));
+    }
+    let before_q: Vec<&(String, String)> = before
+        .query
+        .iter()
+        .filter(|p| !after.query.contains(p))
+        .collect();
+    let after_q: Vec<&(String, String)> = after
+        .query
+        .iter()
+        .filter(|p| !before.query.contains(p))
+        .collect();
+    for p in before_q {
+        changes.push(format!("- query {}={}", p.0, p.1));
+    }
+    for p in after_q {
+        changes.push(format!("+ query {}={}", p.0, p.1));
+    }
+
+    if changes.is_empty() {
+        println!("{}", palette.dim("no changes"));
+    } else {
+        println!("updated `{}`", after.name);
+        for change in changes {
+            println!("  {change}");
+        }
+    }
+}
+
+impl Cli {
+    pub fn run(self) -> Result<ExitCode> {
+        let ctx = Ctx::new(self.no_color)?;
+        match self.command {
+            Command::New(args) => ctx.cmd_new(args).map(|_| ExitCode::SUCCESS),
+            Command::List(args) => ctx.cmd_list(args).map(|_| ExitCode::SUCCESS),
+            Command::Show(args) => ctx.cmd_show(args).map(|_| ExitCode::SUCCESS),
+            Command::Edit(args) => ctx.cmd_edit(args).map(|_| ExitCode::SUCCESS),
+            Command::Rm(args) => ctx.cmd_rm(args).map(|_| ExitCode::SUCCESS),
+            Command::Env { command } => ctx.cmd_env(command).map(|_| ExitCode::SUCCESS),
+            Command::History(args) => ctx.cmd_history(args).map(|_| ExitCode::SUCCESS),
+            Command::ClearHistory => {
+                let count = history::len(&ctx.store)?;
+                history::clear(&ctx.store)?;
+                println!("cleared history ({count} entries)");
+                Ok(ExitCode::SUCCESS)
+            }
+            Command::Run(args) => ctx.cmd_run(args),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::field_reassign_with_default)] // building a spec field by field reads better than a struct literal
+mod tests {
+    use super::*;
+    use crate::store::Store;
+
+    fn temp_store() -> (Store, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("yap-cli-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(&dir);
+        store.ensure_layout().unwrap();
+        (store, dir)
+    }
+
+    fn ctx() -> (Ctx, PathBuf) {
+        let (store, dir) = temp_store();
+        (
+            Ctx {
+                store,
+                palette: Palette { enabled: false },
+            },
+            dir,
+        )
+    }
+
+    #[test]
+    fn flags_reach_the_request_spec_through_the_real_parser() {
+        let cli = Cli::try_parse_from([
+            "yap",
+            "run",
+            "some-request",
+            "-m",
+            "post",
+            "-H",
+            "Accept: application/json",
+            "-q",
+            "page=2",
+            "--bearer",
+            "{{token}}",
+            "--body",
+            "{}",
+            "--body-lang",
+            "json",
+            "--timeout",
+            "1500",
+            "--no-redirect",
+        ])
+        .unwrap();
+        let Command::Run(args) = cli.command else {
+            panic!("expected a run command")
+        };
+        assert_eq!(args.target, "some-request");
+
+        let mut req = RequestDef::new("r", "GET", "https://x");
+        args.spec.apply(&mut req).unwrap();
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.query, vec![("page".into(), "2".into())]);
+        assert_eq!(req.body.as_ref().unwrap().lang, BodyLang::Json);
+        assert_eq!(req.timeout_ms, 1500);
+        assert!(!req.follow_redirects);
+    }
+
+    #[test]
+    fn global_no_color_is_visible_before_dispatch() {
+        let cli = Cli::try_parse_from(["yap", "--no-color", "list"]).unwrap();
+        assert!(cli.no_color);
+        assert!(matches!(cli.command, Command::List(_)));
+    }
+
+    #[test]
+    fn parses_headers_leniently() {
+        let h = parse_header("Accept:application/json").unwrap();
+        assert_eq!(
+            (h.name.as_str(), h.value.as_str()),
+            ("Accept", "application/json")
+        );
+        let h = parse_header("X-Url: https://a/b?c=d").unwrap();
+        assert_eq!(h.value, "https://a/b?c=d");
+        assert!(parse_header("no colon here").is_err());
+        assert!(parse_header("bad header: x").is_err());
+    }
+
+    #[test]
+    fn parses_query_parameters() {
+        assert_eq!(parse_query_param("a=b").unwrap(), ("a".into(), "b".into()));
+        assert_eq!(
+            parse_query_param("a=b=c").unwrap(),
+            ("a".into(), "b=c".into())
+        );
+        assert!(parse_query_param("novalue").is_err());
+    }
+
+    #[test]
+    fn known_methods_are_upper_cased_custom_ones_are_not() {
+        assert_eq!(normalize_method("post"), "POST");
+        assert_eq!(normalize_method("  Patch "), "PATCH");
+        assert_eq!(normalize_method("PROPFIND"), "PROPFIND");
+        assert_eq!(normalize_method("mymethod"), "mymethod");
+    }
+
+    #[test]
+    fn auth_flags_are_mutually_exclusive() {
+        let mut spec = RequestSpec::default();
+        spec.bearer = Some("t".into());
+        spec.basic = Some("u:p".into());
+        let mut req = RequestDef::new("r", "GET", "http://x");
+        let err = spec.apply(&mut req).unwrap_err();
+        assert!(err.to_string().contains("at most one"));
+    }
+
+    #[test]
+    fn spec_builds_a_request() {
+        let mut spec = RequestSpec::default();
+        spec.method = Some("post".into());
+        spec.headers = vec!["Accept: application/json".into()];
+        spec.query = vec!["page=2".into()];
+        spec.body = Some("{\"a\":1}".into());
+        spec.body_lang = Some(BodyLangArg::Json);
+        spec.bearer = Some("{{token}}".into());
+        let mut req = RequestDef::new("create", "GET", "https://api/x");
+        spec.apply(&mut req).unwrap();
+
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.headers.len(), 1);
+        assert_eq!(req.query, vec![("page".into(), "2".into())]);
+        assert_eq!(req.body.as_ref().unwrap().lang, BodyLang::Json);
+        assert_eq!(
+            req.auth,
+            Auth::Bearer {
+                token: "{{token}}".into()
+            }
+        );
+    }
+
+    #[test]
+    fn spec_edits_in_place() {
+        let mut req = RequestDef::new("r", "GET", "https://api/x");
+        req.headers.push(Header {
+            name: "X-Old".into(),
+            value: "1".into(),
+        });
+        let mut spec = RequestSpec::default();
+        spec.remove_headers = vec!["x-old".into()];
+        spec.headers = vec!["X-New: 2".into()];
+        spec.rename = Some("renamed".into());
+        spec.no_redirect = true;
+        spec.apply(&mut req).unwrap();
+        assert_eq!(req.name, "renamed");
+        assert_eq!(req.headers.len(), 1);
+        assert_eq!(req.headers[0].name, "X-New");
+        assert!(!req.follow_redirects);
+    }
+
+    #[test]
+    fn target_lookup_spans_collections() {
+        let (ctx, _dir) = ctx();
+        let mut a = Collection::new("alpha");
+        a.requests
+            .push(RequestDef::new("get users", "GET", "https://a/users"));
+        let mut b = Collection::new("beta");
+        b.requests
+            .push(RequestDef::new("get users", "GET", "https://b/users"));
+        b.requests
+            .push(RequestDef::new("only here", "GET", "https://b/x"));
+        ctx.store.save_collection(&a).unwrap();
+        ctx.store.save_collection(&b).unwrap();
+
+        let (c, _, i) = ctx.find_target("only here", None).unwrap();
+        assert_eq!(c.name, "beta");
+        assert_eq!(c.requests[i].name, "only here");
+
+        let (c, _, _) = ctx.find_target("beta/get users", None).unwrap();
+        assert_eq!(c.name, "beta");
+        let (c, _, _) = ctx.find_target("get users", Some("alpha")).unwrap();
+        assert_eq!(c.name, "alpha");
+
+        let err = ctx.find_target("get users", None).unwrap_err();
+        assert!(err.to_string().contains("matches 2 collections"));
+
+        let err = ctx.find_target("missing", None).unwrap_err();
+        assert!(err.to_string().contains("Known requests"));
+    }
+
+    #[test]
+    fn missing_environment_says_what_exists() {
+        let (ctx, _dir) = ctx();
+        ctx.store.save_env(&Environment::new("dev")).unwrap();
+        let err = ctx.load_env(Some("prod")).unwrap_err();
+        assert!(err.to_string().contains("no environment `prod`"));
+        assert!(err.to_string().contains("dev"));
+    }
+
+    #[test]
+    fn no_environment_means_no_variables() {
+        let (ctx, _dir) = ctx();
+        let env = ctx.load_env(None).unwrap();
+        assert!(env.variables.is_empty());
+    }
+
+    #[test]
+    fn ad_hoc_targets_are_detected() {
+        assert!(looks_like_url("https://example.com/x"));
+        assert!(looks_like_url("http://localhost:8080"));
+        assert!(!looks_like_url("my-api/get-users"));
+    }
+
+    #[test]
+    fn not_found_lists_what_was_available() {
+        let mut c = Collection::new("demo");
+        c.requests.push(RequestDef::new("one", "GET", "http://x"));
+        let msg = not_found(&c, "two");
+        assert!(msg.contains("no request `two`"));
+        assert!(msg.contains("demo/one"));
+    }
+}

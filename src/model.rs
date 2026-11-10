@@ -73,12 +73,6 @@ pub enum Auth {
     },
 }
 
-impl Auth {
-    pub fn is_none(&self) -> bool {
-        matches!(self, Auth::None)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RequestDef {
@@ -159,12 +153,6 @@ impl Collection {
         }
     }
 
-    pub fn find_mut(&mut self, needle: &str) -> Option<&mut RequestDef> {
-        self.requests
-            .iter_mut()
-            .find(|r| Self::lookup_match(r, needle) || r.id == needle)
-    }
-
     /// Returns the index of the request matching `needle`, or `None`.
     pub fn find_index(&self, needle: &str) -> Option<usize> {
         self.requests
@@ -177,20 +165,11 @@ impl Collection {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Environment {
     pub name: String,
     pub variables: Vec<(String, String)>,
-}
-
-impl Default for Environment {
-    fn default() -> Self {
-        Environment {
-            name: String::new(),
-            variables: Vec::new(),
-        }
-    }
 }
 
 impl Environment {
@@ -257,7 +236,7 @@ mod tests {
         assert!(r.follow_redirects);
         assert_eq!(r.timeout_ms, 30_000);
         assert!(!r.id.is_empty());
-        assert!(r.auth.is_none());
+        assert!(matches!(r.auth, Auth::None));
     }
 
     #[test]
