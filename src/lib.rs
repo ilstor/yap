@@ -1,0 +1,17 @@
+//! yap's core: what is stored, how variables resolve, how a request goes out
+//! and what came back.
+//!
+//! The front-ends live elsewhere — `src/main.rs` and `src/cli.rs` for the
+//! command line, `ui` for the terminal UI. Everything reachable from here is
+//! testable without a terminal and, apart from `engine::send`, without a
+//! network: `engine::prepare` turns a stored request plus an environment into
+//! the exact URL, headers and body that will go out, and `engine::send` is the
+//! only function that touches a socket.
+
+pub mod engine;
+pub mod fmt;
+pub mod history;
+pub mod model;
+pub mod output;
+pub mod store;
+pub mod template;

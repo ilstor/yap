@@ -1,12 +1,9 @@
 //! yap — Yet Another Postman: a small HTTP client in the terminal.
+//!
+//! The binary is the command-line front-end; the behaviour it drives lives in
+//! the `yap` library (`src/lib.rs`), which the terminal UI uses too.
 
 mod cli;
-mod engine;
-mod history;
-mod model;
-mod output;
-mod store;
-mod template;
 
 use clap::Parser;
 

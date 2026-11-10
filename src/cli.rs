@@ -7,11 +7,13 @@ use std::process::ExitCode;
 use anyhow::{Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 
-use crate::engine;
-use crate::history;
-use crate::model::{Auth, Body, BodyLang, Collection, Environment, Header, RequestDef};
-use crate::output::{self, Palette};
-use crate::store::{Store, StoreError, slugify};
+use yap::engine;
+use yap::history;
+use yap::model::{Auth, Body, BodyLang, Collection, Environment, Header, RequestDef};
+use yap::fmt;
+use yap::fmt::truncate;
+use yap::output::{self, Palette};
+use yap::store::{Store, StoreError, slugify};
 
 const DEFAULT_COLLECTION: &str = "default";
 
@@ -234,9 +236,9 @@ impl RequestSpec {
                 key: key.to_string(),
                 value: value.to_string(),
                 location: if self.api_key_query {
-                    crate::model::AuthLocation::Query
+                    yap::model::AuthLocation::Query
                 } else {
-                    crate::model::AuthLocation::Header
+                    yap::model::AuthLocation::Header
                 },
             };
         }
@@ -739,7 +741,7 @@ impl Ctx {
                 record.status,
                 record.method,
                 format!("{} ms", record.elapsed_ms),
-                output::human_size(record.size_bytes),
+                fmt::human_size(record.size_bytes),
                 record.url,
             );
         }
@@ -856,15 +858,6 @@ fn not_found(collection: &Collection, needle: &str) -> String {
             collection.name,
             known.join(", ")
         )
-    }
-}
-
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        text.to_string()
-    } else {
-        let cut: String = text.chars().take(max.saturating_sub(1)).collect();
-        format!("{cut}…")
     }
 }
 
@@ -989,7 +982,7 @@ impl Cli {
 #[allow(clippy::field_reassign_with_default)] // building a spec field by field reads better than a struct literal
 mod tests {
     use super::*;
-    use crate::store::Store;
+    use yap::store::Store;
 
     fn temp_store() -> (Store, PathBuf) {
         let dir = std::env::temp_dir().join(format!("yap-cli-{}", uuid::Uuid::new_v4()));

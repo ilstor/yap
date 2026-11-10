@@ -61,8 +61,7 @@ impl Store {
         }
     }
 
-    /// Used by tests to point a `Store` at a scratch directory.
-    #[cfg(test)]
+    /// Point a store at a specific directory instead of the configured one.
     pub fn at(root: impl AsRef<Path>) -> Store {
         Store {
             root: root.as_ref().to_path_buf(),

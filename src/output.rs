@@ -1,14 +1,15 @@
-//! Human-readable output: status lines, headers, bodies.
+//! Human-readable CLI output: colour decisions and printing.
 //!
-//! Colour is off when stdout is not a terminal, when NO_COLOR/TERM=dumb says
-//! so, or when --no-color is passed. Every writer goes through `Palette`, so
-//! there is exactly one place that decides.
+//! The wording comes from `fmt`; this file only decides how it looks. Colour is
+//! off when stdout is not a terminal, when NO_COLOR/TERM=dumb says so, or when
+//! --no-color is passed — `Palette` is the one place that decides.
 
 use std::io::IsTerminal;
 
 use owo_colors::OwoColorize;
 
 use crate::engine::PreparedRequest;
+use crate::fmt::{self, Part};
 use crate::model::{BodyKind, ResponseRecord};
 
 #[derive(Debug, Clone, Copy)]
@@ -60,37 +61,18 @@ impl Palette {
     }
 }
 
-pub fn human_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    format!("{value:.1} {}", UNITS[unit])
-}
-
-/// `GET https://host/path · 200 OK · 341 ms · 1.2 KB · application/json`
 pub fn summary_line(palette: &Palette, record: &ResponseRecord) -> String {
-    let status = format!("{} {}", record.status, record.status_text)
-        .trim()
-        .to_string();
-    let mut parts = vec![
-        palette.bold(&record.method),
-        record.url.clone(),
-        palette.status(record.status, &status),
-        format!("{} ms", record.elapsed_ms),
-        human_size(record.size_bytes),
-    ];
-    if let Some(ct) = &record.content_type {
-        parts.push(palette.dim(ct));
-    }
-    let sep = palette.dim(" · ");
-    parts.join(&sep)
+    let parts = fmt::summary(record)
+        .into_iter()
+        .map(|(kind, value)| match kind {
+            Part::Method => palette.bold(&value),
+            Part::Status => palette.status(record.status, &value),
+            Part::ContentType => palette.dim(&value),
+            _ => value,
+        })
+        .collect::<Vec<_>>();
+    let separator = palette.dim(" · ");
+    parts.join(&separator)
 }
 
 pub fn print_headers(palette: &Palette, record: &ResponseRecord) {
@@ -109,26 +91,11 @@ pub fn print_body(palette: &Palette, record: &ResponseRecord) {
                 record.size_bytes
             ))
         ),
-        BodyKind::Text => match pretty_json(record) {
+        BodyKind::Text => match fmt::pretty_json(record) {
             Some(pretty) => println!("{pretty}"),
             None => println!("{}", record.body),
         },
     }
-}
-
-/// Pretty-print bodies that are JSON, whether or not the server said so.
-pub fn pretty_json(record: &ResponseRecord) -> Option<String> {
-    let looks_json = record
-        .content_type
-        .as_deref()
-        .is_some_and(|ct| ct.contains("json"))
-        || record.body.trim_start().starts_with('{')
-        || record.body.trim_start().starts_with('[');
-    if !looks_json {
-        return None;
-    }
-    let value: serde_json::Value = serde_json::from_str(record.body.trim()).ok()?;
-    serde_json::to_string_pretty(&value).ok()
 }
 
 /// What we are about to send, variables and all. This is the answer to
@@ -139,19 +106,11 @@ pub fn print_prepared(palette: &Palette, prepared: &PreparedRequest) {
         palette.bold(prepared.method.as_str()),
         prepared.url
     );
-    let width = prepared
-        .headers
-        .iter()
-        .map(|h| h.name.len())
-        .max()
-        .unwrap_or(0);
     for h in &prepared.headers {
         println!(
             "{} {}",
             palette.dim(&format!("{}:", h.name)),
-            // keep the alignment of long values readable
             h.value
-                .replace("\n", &format!("\n{}", " ".repeat(width + 1)))
         );
     }
     if let Some(body) = &prepared.body {
@@ -198,7 +157,7 @@ pub fn print_redirect_note(palette: &Palette, record: &ResponseRecord) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::BodyKind;
+    use crate::model::ResponseRecord;
 
     fn record() -> ResponseRecord {
         ResponseRecord {
@@ -219,25 +178,15 @@ mod tests {
     }
 
     #[test]
-    fn sizes_are_readable() {
-        assert_eq!(human_size(0), "0 B");
-        assert_eq!(human_size(512), "512 B");
-        assert_eq!(human_size(1536), "1.5 KB");
-        assert_eq!(human_size(5 * 1024 * 1024), "5.0 MB");
-    }
-
-    #[test]
-    fn no_color_output_has_no_escape_codes() {
+    fn no_color_output_has_no_escape_codes_and_keeps_the_text() {
         let p = Palette { enabled: false };
         let line = summary_line(&p, &record());
         assert!(!line.contains('\x1b'), "got {line}");
-        assert!(line.contains("404 Not Found"));
-        assert!(line.contains("9 B"));
-        assert!(line.contains("application/json"));
+        assert_eq!(line, fmt::plain_summary_line(&record()));
     }
 
     #[test]
-    fn color_output_colours_the_status_but_keeps_the_text() {
+    fn color_output_styles_but_does_not_change_the_text() {
         let p = Palette { enabled: true };
         let line = summary_line(&p, &record());
         assert!(line.contains('\x1b'));
@@ -245,21 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn json_bodies_are_pretty_printed() {
-        assert_eq!(pretty_json(&record()).unwrap(), "{\n  \"a\": 1\n}");
-    }
-
-    #[test]
-    fn bodies_that_are_not_json_are_left_alone() {
-        let mut r = record();
-        r.content_type = Some("text/html".into());
-        r.body = "<html><body>hi</body></html>".into();
-        assert!(pretty_json(&r).is_none());
-    }
-
-    #[test]
-    fn palette_follows_the_environment() {
-        // an explicit decision always wins over terminal detection
+    fn an_explicit_choice_beats_terminal_detection() {
         assert!(!Palette::new(Some(false)).enabled);
         assert!(Palette::new(Some(true)).enabled);
     }
