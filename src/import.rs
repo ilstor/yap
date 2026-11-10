@@ -33,12 +33,12 @@ pub fn parse(text: &str) -> Result<ImportReport> {
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("imported");
-    if let Some(schema) = root.pointer("/info/schema").and_then(Value::as_str) {
-        if !schema.contains("collection/v2.") {
-            warnings.push(format!(
-                "collection declares an unexpected schema `{schema}`; importing it as v2.x anyway"
-            ));
-        }
+    if let Some(schema) = root.pointer("/info/schema").and_then(Value::as_str)
+        && !schema.contains("collection/v2.")
+    {
+        warnings.push(format!(
+            "collection declares an unexpected schema `{schema}`; importing it as v2.x anyway"
+        ));
     }
 
     let mut collection = Collection::new(name);
@@ -90,14 +90,14 @@ pub fn parse(text: &str) -> Result<ImportReport> {
     }
 
     let environment = environment_from(&root, name);
-    if let Some(env) = &environment {
-        if !env.variables.is_empty() {
-            warnings.push(format!(
-                "{} collection variables imported as environment `{}`",
-                env.variables.len(),
-                env.name
-            ));
-        }
+    if let Some(env) = &environment
+        && !env.variables.is_empty()
+    {
+        warnings.push(format!(
+            "{} collection variables imported as environment `{}`",
+            env.variables.len(),
+            env.name
+        ));
     }
 
     Ok(ImportReport {
@@ -187,7 +187,10 @@ fn import_item(
     warnings: &mut Vec<String>,
     stats: &mut Stats,
 ) {
-    let name = item.get("name").and_then(Value::as_str).unwrap_or("untitled");
+    let name = item
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("untitled");
 
     // a folder is an item with `item` inside it
     if let Some(Value::Array(children)) = item.get("item") {
@@ -244,9 +247,9 @@ fn import_item(
             None => {
                 let kind = auth.get("type").and_then(Value::as_str).unwrap_or("?");
                 if kind != "noauth" && kind != "no-auth" {
-                    stats.unsupported_auth.push(format!(
-                        "{kind} (in {full_name})"
-                    ));
+                    stats
+                        .unsupported_auth
+                        .push(format!("{kind} (in {full_name})"));
                 }
             }
         }
@@ -276,7 +279,11 @@ fn request_from(object: &Value, full_name: &str, stats: &mut Stats) -> RequestDe
         .and_then(as_array);
     if let Some(headers) = headers {
         for header in headers {
-            if header.get("disabled").and_then(Value::as_bool).unwrap_or(false) {
+            if header
+                .get("disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
                 stats.disabled_headers += 1;
                 continue;
             }
@@ -423,7 +430,11 @@ fn options(auth: &Value, kind: &str) -> Vec<(String, String)> {
                 .iter()
                 .filter_map(|item| {
                     let key = item.get("key")?.as_str()?.to_string();
-                    let value = item.get("value").and_then(Value::as_str).unwrap_or("").to_string();
+                    let value = item
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
                     Some((key, value))
                 })
                 .collect()
@@ -484,7 +495,11 @@ fn environment_from(root: &Value, collection_name: &str) -> Option<Environment> 
     let variables = root.get("variable").and_then(as_array)?;
     let mut env = Environment::new(format!("{collection_name} (imported)"));
     for variable in variables {
-        if variable.get("disabled").and_then(Value::as_bool).unwrap_or(false) {
+        if variable
+            .get("disabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
             continue;
         }
         let key = variable.get("key").and_then(Value::as_str).unwrap_or("");
@@ -596,7 +611,12 @@ mod tests {
     fn imports_requests_with_their_shape() {
         let report = report();
         assert_eq!(report.collection.name, "Staging API");
-        let names: Vec<&str> = report.collection.requests.iter().map(|r| r.name.as_str()).collect();
+        let names: Vec<&str> = report
+            .collection
+            .requests
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect();
         assert_eq!(
             names,
             vec!["list users", "users / create", "signed", "shorthand"]
@@ -608,7 +628,12 @@ mod tests {
         assert_eq!(first.headers.len(), 1);
         assert_eq!(first.headers[0].name, "Accept");
         assert_eq!(first.body.as_ref().unwrap().lang, BodyLang::Json);
-        assert_eq!(first.auth, Auth::Bearer { token: "{{token}}".into() });
+        assert_eq!(
+            first.auth,
+            Auth::Bearer {
+                token: "{{token}}".into()
+            }
+        );
     }
 
     #[test]
@@ -680,7 +705,10 @@ mod tests {
             "environment `Staging API (imported)`",
             "collection-level basic auth",
         ] {
-            assert!(warnings.contains(expected), "missing warning {expected:?} in:\n{warnings}");
+            assert!(
+                warnings.contains(expected),
+                "missing warning {expected:?} in:\n{warnings}"
+            );
         }
         // the disabled query parameter in the structured URL never arrives
         assert!(!warnings.contains("0 "));
@@ -724,9 +752,11 @@ mod tests {
         // an object without items is not an error, it is a warning
         let report = parse(r#"{"info":{"name":"empty"}}"#).unwrap();
         assert!(report.collection.requests.is_empty());
-        assert!(report
-            .warnings
-            .iter()
-            .any(|w| w.contains("no `item` array")));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("no `item` array"))
+        );
     }
 }

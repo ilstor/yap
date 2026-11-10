@@ -107,11 +107,7 @@ pub fn print_prepared(palette: &Palette, prepared: &PreparedRequest) {
         prepared.url
     );
     for h in &prepared.headers {
-        println!(
-            "{} {}",
-            palette.dim(&format!("{}:", h.name)),
-            h.value
-        );
+        println!("{} {}", palette.dim(&format!("{}:", h.name)), h.value);
     }
     if let Some(body) = &prepared.body {
         println!("{}", palette.dim("-- body --"));

@@ -8,13 +8,14 @@ use anyhow::{Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 
 use yap::engine;
-use yap::history;
-use yap::model::{Auth, Body, BodyLang, Collection, Environment, Header, RequestDef};
 use yap::fmt;
 use yap::fmt::truncate;
+use yap::history;
 use yap::import;
+use yap::model::{Auth, Body, BodyLang, Collection, Environment, Header, RequestDef};
 use yap::output::{self, Palette};
 use yap::store::{Store, StoreError, slugify};
+use yap::ui;
 
 const DEFAULT_COLLECTION: &str = "default";
 
@@ -55,6 +56,8 @@ pub(crate) enum Command {
     Edit(EditArgs),
     /// Delete a request, or a whole collection.
     Rm(RmArgs),
+    /// Open the collections, requests and responses in the terminal UI.
+    Ui(UiArgs),
     /// Import a Postman v2.x collection (and its variables).
     Import(ImportArgs),
     /// Manage environments (variables resolved at send time).
@@ -213,10 +216,10 @@ impl RequestSpec {
                 }),
                 content,
             });
-        } else if let Some(lang) = self.body_lang {
-            if let Some(body) = req.body.as_mut() {
-                body.lang = lang.into();
-            }
+        } else if let Some(lang) = self.body_lang
+            && let Some(body) = req.body.as_mut()
+        {
+            body.lang = lang.into();
         }
 
         if self.no_auth {
@@ -380,6 +383,13 @@ pub(crate) struct RmArgs {
 }
 
 #[derive(Args)]
+pub(crate) struct UiArgs {
+    /// environment to resolve variables with (or set YAP_ENV)
+    #[arg(short = 'e', long)]
+    env: Option<String>,
+}
+
+#[derive(Args)]
 pub(crate) struct ImportArgs {
     /// path to a Postman collection JSON, or - to read standard input
     file: String,
@@ -531,7 +541,10 @@ impl Ctx {
                 if known.is_empty() {
                     bail!("no stored requests. Add one with `yap new \"name\" <url>`");
                 }
-                bail!("no request `{target}`. Known requests: {}", known.join(", "));
+                bail!(
+                    "no request `{target}`. Known requests: {}",
+                    known.join(", ")
+                );
             }
         }
     }
@@ -699,7 +712,9 @@ impl Ctx {
             report.warnings.join("; ")
         );
 
-        let name = args.collection.unwrap_or_else(|| std::mem::take(&mut report.collection.name));
+        let name = args
+            .collection
+            .unwrap_or_else(|| std::mem::take(&mut report.collection.name));
         let slug = slugify(&name);
         ensure!(
             !self.store.collection_path(&slug).is_file(),
@@ -735,6 +750,10 @@ impl Ctx {
                 .dim(&format!("see them with: yap list -c {name}"))
         );
         Ok(())
+    }
+
+    fn cmd_ui(&self, args: UiArgs) -> Result<()> {
+        ui::run(&self.store, ui::UiOptions { env: args.env })
     }
 
     fn cmd_env(&self, command: EnvCommand) -> Result<()> {
@@ -1045,6 +1064,7 @@ impl Cli {
             Command::Show(args) => ctx.cmd_show(args).map(|_| ExitCode::SUCCESS),
             Command::Edit(args) => ctx.cmd_edit(args).map(|_| ExitCode::SUCCESS),
             Command::Rm(args) => ctx.cmd_rm(args).map(|_| ExitCode::SUCCESS),
+            Command::Ui(args) => ctx.cmd_ui(args).map(|_| ExitCode::SUCCESS),
             Command::Import(args) => ctx.cmd_import(args).map(|_| ExitCode::SUCCESS),
             Command::Env { command } => ctx.cmd_env(command).map(|_| ExitCode::SUCCESS),
             Command::History(args) => ctx.cmd_history(args).map(|_| ExitCode::SUCCESS),
@@ -1255,9 +1275,7 @@ mod tests {
         let (collection, _, index) = ctx.find_target("admin / ping", None).unwrap();
         assert_eq!(collection.requests[index].name, "admin / ping");
 
-        let (collection, _, _) = ctx
-            .find_target("imported-api/admin / ping", None)
-            .unwrap();
+        let (collection, _, _) = ctx.find_target("imported-api/admin / ping", None).unwrap();
         assert_eq!(collection.name, "Imported API");
 
         let (collection, _, _) = ctx

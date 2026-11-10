@@ -2,7 +2,7 @@
 name = "yap"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "Yet Another Postman: a tiny HTTP client - save requests to collections, resolve environments, send them, inspect responses."
 license = "MIT"
 
@@ -28,6 +28,7 @@ chrono = "0.4"
 dirs = "6"
 owo-colors = "4"
 base64 = "0.22"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
 
 [dev-dependencies]
 assert_cmd = "2"

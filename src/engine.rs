@@ -99,13 +99,14 @@ pub fn prepare(req: &RequestDef, env: &Environment) -> Result<PreparedRequest> {
         _ => None,
     };
 
-    if body.as_ref().is_some_and(|b| !b.is_empty()) && req.explicit_content_type().is_none() {
-        if let Some(ct) = implied_content_type(req.body.as_ref().map(|b| b.lang)) {
-            headers.push(Header {
-                name: "Content-Type".into(),
-                value: ct.into(),
-            });
-        }
+    if body.as_ref().is_some_and(|b| !b.is_empty())
+        && req.explicit_content_type().is_none()
+        && let Some(ct) = implied_content_type(req.body.as_ref().map(|b| b.lang))
+    {
+        headers.push(Header {
+            name: "Content-Type".into(),
+            value: ct.into(),
+        });
     }
 
     // Validate header names here rather than at send time: --dry-run should

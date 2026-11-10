@@ -380,9 +380,18 @@ fn importing_a_postman_collection_leaves_working_requests_behind() {
     std::fs::write(&file, POSTMAN_COLLECTION).unwrap();
 
     let text = out(&scratch.ok(&["import", file.to_str().unwrap()]));
-    assert!(text.contains("imported 2 requests into `Imported API`"), "{text}");
-    assert!(text.contains("created environment `Imported API (imported)` with 1 variable"), "{text}");
-    assert!(text.contains("note: 1 request came from a folder"), "{text}");
+    assert!(
+        text.contains("imported 2 requests into `Imported API`"),
+        "{text}"
+    );
+    assert!(
+        text.contains("created environment `Imported API (imported)` with 1 variable"),
+        "{text}"
+    );
+    assert!(
+        text.contains("note: 1 request came from a folder"),
+        "{text}"
+    );
 
     let listed = out(&scratch.ok(&["list", "-c", "Imported API"]));
     assert!(listed.contains("admin / ping"), "{listed}");
@@ -417,7 +426,10 @@ fn a_collection_can_be_piped_in() {
         &["import", "-", "-c", "from-stdin", "--env", "stdin-env"],
         POSTMAN_COLLECTION,
     ));
-    assert!(text.contains("imported 2 requests into `from-stdin`"), "{text}");
+    assert!(
+        text.contains("imported 2 requests into `from-stdin`"),
+        "{text}"
+    );
     assert!(text.contains("created environment `stdin-env`"), "{text}");
     assert!(out(&scratch.ok(&["list"])).contains("from-stdin  2 requests"));
 }
@@ -432,5 +444,9 @@ fn a_file_that_is_not_a_collection_says_so() {
 
     std::fs::write(&file, r#"{"info": {"name": "empty"}}"#).unwrap();
     let empty = scratch.run(&["import", file.to_str().unwrap()]).code(1);
-    assert!(err(&empty).contains("no requests in that file"), "{}", err(&empty));
+    assert!(
+        err(&empty).contains("no requests in that file"),
+        "{}",
+        err(&empty)
+    );
 }

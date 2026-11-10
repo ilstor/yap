@@ -1,0 +1,120 @@
+//! The terminal UI.
+//!
+//! State and key handling live here and know nothing about drawing; drawing
+//! lives in `render` and knows nothing about input. That split is what keeps a
+//! TUI testable — the interesting behaviour is asserted here as plain Rust, and
+//! `render` is covered by a snapshot of what a terminal would receive.
+
+mod app;
+mod render;
+
+pub use app::{App, BODY_VIEW_CAP};
+
+use std::io::IsTerminal;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use anyhow::Result;
+use ratatui::crossterm::event::{self, Event, KeyEventKind};
+
+use crate::engine;
+use crate::model::ResponseRecord;
+use crate::store::Store;
+
+/// What the UI was asked to start with.
+#[derive(Debug, Default)]
+pub struct UiOptions {
+    pub env: Option<String>,
+}
+
+/// Anything the background worker can come back with.
+enum WorkerMessage {
+    Done(Box<ResponseRecord>),
+    Failed(String),
+}
+
+/// A short poll interval: low enough that typing and scrolling feel instant,
+/// long enough that an idle UI costs nothing.
+const TICK: Duration = Duration::from_millis(60);
+
+pub fn run(store: &Store, options: UiOptions) -> Result<()> {
+    // crossterm is perfectly happy to "enter the alternate screen" on a pipe,
+    // which leaves a draw loop spinning forever with nobody watching
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        anyhow::bail!(
+            "`yap ui` needs a terminal on stdin and stdout; use `yap run <request>` in scripts and pipes"
+        );
+    }
+
+    let mut app = App::load(store, options.env.as_deref())?;
+
+    // installs raw mode, the alternate screen and a panic hook that puts the
+    // terminal back the way it was found
+    // terminal back the way it was found. try_init rather than init so that a
+    // pipe instead of a terminal is an error message, not a panic.
+    let mut terminal = match ratatui::try_init() {
+        Ok(terminal) => terminal,
+        Err(error) => {
+            return Err(anyhow::Error::new(error).context("could not take over the terminal"));
+        }
+    };
+    let result = event_loop(&mut terminal, &mut app);
+    // whatever happened above, the terminal goes back to how it was found
+    ratatui::restore();
+    result?;
+    Ok(())
+}
+
+fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Result<()> {
+    let (tx, rx) = mpsc::channel::<WorkerMessage>();
+    let mut worker: Option<thread::JoinHandle<()>> = None;
+
+    loop {
+        terminal.draw(|frame| render::draw(frame, app))?;
+        if app.quit {
+            return Ok(());
+        }
+
+        // a response that arrived since the last frame
+        if let Ok(message) = rx.try_recv() {
+            match message {
+                WorkerMessage::Done(record) => app.finish_request(*record),
+                WorkerMessage::Failed(error) => app.fail_request(&error),
+            }
+            worker = None;
+        }
+
+        if app.pending() {
+            app.advance_spinner();
+        }
+
+        // ask to run: prepare here (it is pure and can fail on a missing
+        // variable), send on a worker so the interface stays responsive
+        if let Some((prepared, source)) = app.take_run_request() {
+            if worker.is_some() {
+                app.note("a request is already running; yap cannot cancel one yet");
+            } else {
+                let tx = tx.clone();
+                worker = Some(thread::spawn(move || {
+                    let message = match engine::send(&prepared, &source) {
+                        Ok(executed) => WorkerMessage::Done(Box::new(executed.record)),
+                        Err(error) => WorkerMessage::Failed(error.to_string()),
+                    };
+                    let _ = tx.send(message);
+                }));
+                app.start_request();
+            }
+        }
+
+        if event::poll(TICK)?
+            && let Event::Key(key) = event::read()?
+        {
+            // Windows delivers both Press and Release events; acting on both
+            // would move the selection twice per keystroke
+            if key.kind == KeyEventKind::Press {
+                app.handle_key(key.code, key.modifiers);
+            }
+        }
+    }
+}

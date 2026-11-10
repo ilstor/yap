@@ -16,3 +16,4 @@ pub mod model;
 pub mod output;
 pub mod store;
 pub mod template;
+pub mod ui;

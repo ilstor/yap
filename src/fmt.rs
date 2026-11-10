@@ -133,7 +133,10 @@ mod tests {
                 Part::ContentType
             ]
         );
-        assert_eq!(plain_summary_line(&record()), "GET · https://example.com/a · 404 Not Found · 7 ms · 9 B · application/json");
+        assert_eq!(
+            plain_summary_line(&record()),
+            "GET · https://example.com/a · 404 Not Found · 7 ms · 9 B · application/json"
+        );
     }
 
     #[test]
