@@ -1,3 +1,4 @@
+mod engine;
 mod model;
 mod store;
 mod template;

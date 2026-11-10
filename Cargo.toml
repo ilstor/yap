@@ -6,17 +6,28 @@ rust-version = "1.85"
 description = "A tiny Postman-like HTTP client: save requests to collections, resolve environments, send them, inspect responses."
 license = "MIT"
 
+[features]
+# TLS is a feature because the two backends have different build requirements:
+# native-tls uses the OS stack (Schannel on Windows, Security.framework on macOS,
+# OpenSSL on Linux), rustls is self-contained but pulls in aws-lc-sys, which
+# needs a working C compiler.
+default = ["tls-native"]
+tls-native = ["reqwest/native-tls"]
+tls-rustls = ["reqwest/rustls"]
+
 [dependencies]
 anyhow = "1"
 thiserror = "2"
 clap = { version = "4.6", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.13", features = ["blocking", "cookies", "gzip", "brotli", "zstd", "json"] }
+url = "2"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "charset", "http2", "system-proxy", "cookies", "gzip", "brotli", "json"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = "0.4"
 dirs = "6"
 owo-colors = "4"
+base64 = "0.22"
 
 [dev-dependencies]
 assert_cmd = "2"
