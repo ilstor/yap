@@ -11,7 +11,9 @@ use base64::Engine as _;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, Url};
 
-use crate::model::{Auth, AuthLocation, BodyKind, BodyLang, Environment, Header, RequestDef, ResponseRecord};
+use crate::model::{
+    Auth, AuthLocation, BodyKind, BodyLang, Environment, Header, RequestDef, ResponseRecord,
+};
 use crate::template;
 
 #[derive(Debug, thiserror::Error)]
@@ -51,29 +53,34 @@ pub struct PreparedRequest {
 }
 
 pub fn prepare(req: &RequestDef, env: &Environment) -> Result<PreparedRequest> {
-    let url_text = template::render(&req.url, env)?;
-    let mut url = Url::parse(&url_text).map_err(|source| PrepareError::Url {
-        url: url_text.clone(),
-        source,
-    })?;
+    // Every field is rendered before the result is looked at, so one run names
+    // every variable that still needs a value instead of one per retry.
+    let mut holes = template::Holes::default();
 
+    let url_text = holes.render(&req.url, env);
     let header_pairs: Vec<(String, String)> = req
         .headers
         .iter()
         .map(|h| (h.name.clone(), h.value.clone()))
         .collect();
-    let mut headers: Vec<Header> = template::render_pairs(&header_pairs, env)?
+    let mut headers: Vec<Header> = holes
+        .pairs(&header_pairs, env)
         .into_iter()
         .map(|(name, value)| Header { name, value })
         .collect();
-
-    let query_pairs = template::render_pairs(&req.query, env)?;
-
-    // Auth is resolved into plain headers/query so what we print in --dry-run
-    // is exactly what goes out.
-    let auth = render_auth(&req.auth, env)?;
+    let query_pairs = holes.pairs(&req.query, env);
+    let body_text = req.body.as_ref().map(|b| holes.render(&b.content, env));
+    // Auth is resolved into plain headers/query so what --dry-run prints is
+    // exactly what goes out.
+    let auth = render_auth(&req.auth, &mut holes, env);
     let auth_query = apply_auth(&auth, &mut headers)?;
 
+    holes.finish()?;
+
+    let mut url = Url::parse(&url_text).map_err(|source| PrepareError::Url {
+        url: url_text,
+        source,
+    })?;
     for (k, v) in query_pairs {
         url.query_pairs_mut().append_pair(&k, &v);
     }
@@ -81,18 +88,16 @@ pub fn prepare(req: &RequestDef, env: &Environment) -> Result<PreparedRequest> {
         url.query_pairs_mut().append_pair(&k, &v);
     }
 
-    let body = req
-        .body
-        .as_ref()
-        .map(|b| {
-            let rendered = template::render(&b.content, env)?;
-            if b.lang == BodyLang::Json && !rendered.trim().is_empty() {
-                serde_json::from_str::<serde_json::Value>(&rendered)
+    let body = match (req.body.as_ref(), body_text) {
+        (Some(definition), Some(text)) => {
+            if definition.lang == BodyLang::Json && !text.trim().is_empty() {
+                serde_json::from_str::<serde_json::Value>(&text)
                     .map_err(|source| PrepareError::InvalidJsonBody { source })?;
             }
-            Ok::<_, PrepareError>(rendered)
-        })
-        .transpose()?;
+            Some(text)
+        }
+        _ => None,
+    };
 
     if body.as_ref().is_some_and(|b| !b.is_empty()) && req.explicit_content_type().is_none() {
         if let Some(ct) = implied_content_type(req.body.as_ref().map(|b| b.lang)) {
@@ -103,7 +108,7 @@ pub fn prepare(req: &RequestDef, env: &Environment) -> Result<PreparedRequest> {
         }
     }
 
-    // Validate header names here rather than at send time: `--dry-run` should
+    // Validate header names here rather than at send time: --dry-run should
     // fail exactly the way a real send would.
     to_header_map(&headers)?;
 
@@ -132,22 +137,26 @@ fn implied_content_type(lang: Option<BodyLang>) -> Option<&'static str> {
 
 /// Variables inside auth values are resolved like anywhere else, so a token
 /// can live in the environment and never appear in the collection file.
-fn render_auth(auth: &Auth, env: &Environment) -> Result<Auth> {
-    Ok(match auth {
+fn render_auth(auth: &Auth, holes: &mut template::Holes, env: &Environment) -> Auth {
+    match auth {
         Auth::None => Auth::None,
         Auth::Bearer { token } => Auth::Bearer {
-            token: template::render(token, env)?,
+            token: holes.render(token, env),
         },
         Auth::Basic { username, password } => Auth::Basic {
-            username: template::render(username, env)?,
-            password: template::render(password, env)?,
+            username: holes.render(username, env),
+            password: holes.render(password, env),
         },
-        Auth::ApiKey { key, value, location } => Auth::ApiKey {
-            key: template::render(key, env)?,
-            value: template::render(value, env)?,
+        Auth::ApiKey {
+            key,
+            value,
+            location,
+        } => Auth::ApiKey {
+            key: holes.render(key, env),
+            value: holes.render(value, env),
             location: *location,
         },
-    })
+    }
 }
 
 /// Returns a query parameter when the auth scheme puts one there.
@@ -155,7 +164,10 @@ fn apply_auth(auth: &Auth, headers: &mut Vec<Header>) -> Result<Option<(String, 
     match auth {
         Auth::None => Ok(None),
         Auth::Bearer { token } => {
-            if !headers.iter().any(|h| h.name.eq_ignore_ascii_case("authorization")) {
+            if !headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("authorization"))
+            {
                 headers.push(Header {
                     name: "Authorization".into(),
                     value: format!("Bearer {token}"),
@@ -164,7 +176,10 @@ fn apply_auth(auth: &Auth, headers: &mut Vec<Header>) -> Result<Option<(String, 
             Ok(None)
         }
         Auth::Basic { username, password } => {
-            if !headers.iter().any(|h| h.name.eq_ignore_ascii_case("authorization")) {
+            if !headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("authorization"))
+            {
                 let credentials = base64::engine::general_purpose::STANDARD
                     .encode(format!("{username}:{password}"));
                 headers.push(Header {
@@ -174,7 +189,11 @@ fn apply_auth(auth: &Auth, headers: &mut Vec<Header>) -> Result<Option<(String, 
             }
             Ok(None)
         }
-        Auth::ApiKey { key, value, location } => match location {
+        Auth::ApiKey {
+            key,
+            value,
+            location,
+        } => match location {
             AuthLocation::Header => {
                 if !headers.iter().any(|h| h.name.eq_ignore_ascii_case(key)) {
                     headers.push(Header {
@@ -197,8 +216,10 @@ pub fn to_header_map(headers: &[Header]) -> Result<HeaderMap> {
     for h in headers {
         let name = HeaderName::from_bytes(h.name.as_bytes())
             .map_err(|_| PrepareError::InvalidHeaderName(h.name.clone()))?;
-        let value = HeaderValue::from_str(&h.value)
-            .map_err(|_| PrepareError::InvalidHeaderValue { name: h.name.clone() })?;
+        let value =
+            HeaderValue::from_str(&h.value).map_err(|_| PrepareError::InvalidHeaderValue {
+                name: h.name.clone(),
+            })?;
         map.append(name, value);
     }
     Ok(map)
@@ -221,7 +242,10 @@ pub struct Executed {
     pub bytes: Vec<u8>,
 }
 
-pub fn send(prepared: &PreparedRequest, request_ref: &str) -> std::result::Result<Executed, SendError> {
+pub fn send(
+    prepared: &PreparedRequest,
+    request_ref: &str,
+) -> std::result::Result<Executed, SendError> {
     let mut builder = reqwest::blocking::Client::builder()
         .user_agent(concat!("yap/", env!("CARGO_PKG_VERSION")))
         .cookie_store(true)
@@ -252,7 +276,12 @@ pub fn send(prepared: &PreparedRequest, request_ref: &str) -> std::result::Resul
     let response_headers: Vec<(String, String)> = response
         .headers()
         .iter()
-        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("<non-utf8>").to_string()))
+        .map(|(k, v)| {
+            (
+                k.as_str().to_string(),
+                v.to_str().unwrap_or("<non-utf8>").to_string(),
+            )
+        })
         .collect();
     let content_type = response
         .headers()
@@ -282,10 +311,7 @@ pub fn send(prepared: &PreparedRequest, request_ref: &str) -> std::result::Resul
         method: prepared.method.as_str().to_string(),
         url: prepared.url.clone(),
         status: status.as_u16(),
-        status_text: status
-            .canonical_reason()
-            .unwrap_or("")
-            .to_string(),
+        status_text: status.canonical_reason().unwrap_or("").to_string(),
         elapsed_ms,
         size_bytes: bytes.len() as u64,
         headers: response_headers,
@@ -332,6 +358,28 @@ mod tests {
         let err = prepare(&r, &env(&[("base", "https://api.test")])).unwrap_err();
         assert!(matches!(err, PrepareError::Template(_)));
         assert_eq!(err.to_string(), "unresolved template variable(s): id");
+    }
+
+    #[test]
+    fn reports_every_missing_variable_in_one_go() {
+        let mut r = RequestDef::new("r", "POST", "{{base}}/{{id}}");
+        r.query.push(("ref".into(), "{{ref}}".into()));
+        r.headers.push(Header {
+            name: "X-Key".into(),
+            value: "{{key}}".into(),
+        });
+        r.auth = Auth::Bearer {
+            token: "{{token}}".into(),
+        };
+        r.body = Some(Body {
+            lang: BodyLang::Text,
+            content: "{{inbody}}".into(),
+        });
+        let err = prepare(&r, &env(&[("base", "https://api.test")])).unwrap_err();
+        let message = err.to_string();
+        for name in ["id", "ref", "key", "token", "inbody"] {
+            assert!(message.contains(name), "{name} missing from {message}");
+        }
     }
 
     #[test]
@@ -412,7 +460,11 @@ mod tests {
             content: r#"{"a":1}"#.into(),
         });
         let p = prepare(&r, &env(&[])).unwrap();
-        assert!(p.headers.iter().any(|h| h.name == "Content-Type" && h.value == "application/json"));
+        assert!(
+            p.headers
+                .iter()
+                .any(|h| h.name == "Content-Type" && h.value == "application/json")
+        );
 
         let mut r = req();
         r.method = "POST".into();
@@ -483,7 +535,12 @@ mod tests {
             },
         ];
         let map = to_header_map(&headers).unwrap();
-        assert_eq!(map.get_all(HeaderName::from_static("set-retry")).iter().count(), 2);
+        assert_eq!(
+            map.get_all(HeaderName::from_static("set-retry"))
+                .iter()
+                .count(),
+            2
+        );
     }
 
     /// A tiny loopback HTTP server so `send` can be tested without internet.
@@ -507,7 +564,9 @@ mod tests {
                 // a handful of connections is plenty for these tests; the
                 // thread is detached so an unused accept just ends with the run
                 for _ in 0..4 {
-                    let Ok((sock, _)) = listener.accept() else { return };
+                    let Ok((sock, _)) = listener.accept() else {
+                        return;
+                    };
                     let mut reader = BufReader::new(sock.try_clone().unwrap());
                     let mut writer = sock;
                     loop {
@@ -557,7 +616,7 @@ mod tests {
     #[test]
     fn send_records_status_headers_size_and_body() {
         let server = TestServer::start(|_| OK_JSON.as_bytes().to_vec());
-        let mut r = RequestDef::new("local", "GET", &format!("{}/first", server.base));
+        let mut r = RequestDef::new("local", "GET", format!("{}/first", server.base));
         r.timeout_ms = 5_000;
         let out = send(&prepare(&r, &env(&[])).unwrap(), "demo/local").unwrap();
 
@@ -586,7 +645,9 @@ mod tests {
                     .as_bytes()
                     .to_vec()
             } else {
-                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".as_bytes().to_vec()
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                    .as_bytes()
+                    .to_vec()
             }
         });
         let url = format!("{}/first", server.base);
@@ -617,7 +678,7 @@ mod tests {
             out.extend_from_slice(&[0x00, 0x01, 0xff, 0xfe]);
             out
         });
-        let mut r = RequestDef::new("bin", "GET", &format!("{}/first", server.base));
+        let mut r = RequestDef::new("bin", "GET", format!("{}/first", server.base));
         r.timeout_ms = 5_000;
         let out = send(&prepare(&r, &env(&[])).unwrap(), "demo/bin").unwrap();
         assert_eq!(out.record.body_kind, BodyKind::Binary);

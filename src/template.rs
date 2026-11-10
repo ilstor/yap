@@ -61,7 +61,9 @@ fn is_valid_name(name: &str) -> bool {
         return false;
     };
     (first.is_alphabetic() || first == '_')
-        && body.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
+        && body
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
 }
 
 fn resolve(name: &str, env: &Environment) -> Option<String> {
@@ -75,7 +77,9 @@ fn dynamic(name: &str) -> Option<String> {
     match name {
         "uuid" => Some(uuid::Uuid::new_v4().simple().to_string()),
         "timestamp" => Some(chrono::Utc::now().timestamp().to_string()),
-        "isoTimestamp" => Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        "isoTimestamp" => {
+            Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        }
         "randomInt" => {
             // No rand dependency: nanosecond clock bits are plenty for this.
             let nanos = chrono::Utc::now().timestamp_subsec_nanos();
@@ -85,26 +89,49 @@ fn dynamic(name: &str) -> Option<String> {
     }
 }
 
-/// Render every header pair, keeping order.
-pub fn render_pairs<'a>(
-    pairs: impl IntoIterator<Item = &'a (String, String)>,
-    env: &Environment,
-) -> Result<Vec<(String, String)>> {
-    let mut out = Vec::new();
-    let mut missing: Vec<String> = Vec::new();
-    for (k, v) in pairs {
-        match render(k, env) {
-            Ok(k) => match render(v, env) {
-                Ok(v) => out.push((k, v)),
-                Err(e) => missing.extend(e.names),
-            },
-            Err(e) => missing.extend(e.names),
+/// Renders a whole request and collects every unresolved name instead of
+/// stopping at the first one, so fixing an environment is a one-round trip.
+#[derive(Default)]
+pub struct Holes {
+    names: Vec<String>,
+}
+
+impl Holes {
+    /// The rendered text, or empty when the value could not be resolved.
+    pub fn render(&mut self, input: &str, env: &Environment) -> String {
+        match render(input, env) {
+            Ok(value) => value,
+            Err(err) => {
+                for name in err.names {
+                    if !self.names.contains(&name) {
+                        self.names.push(name);
+                    }
+                }
+                String::new()
+            }
         }
     }
-    if missing.is_empty() {
-        Ok(out)
-    } else {
-        Err(Unresolved { names: missing })
+
+    pub fn pairs(
+        &mut self,
+        pairs: &[(String, String)],
+        env: &Environment,
+    ) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(key, value)| (self.render(key, env), self.render(value, env)))
+            .collect()
+    }
+
+    /// Ok only if nothing was left unresolved.
+    pub fn finish(&self) -> Result<()> {
+        if self.names.is_empty() {
+            Ok(())
+        } else {
+            Err(Unresolved {
+                names: self.names.clone(),
+            })
+        }
     }
 }
 
@@ -134,7 +161,10 @@ mod tests {
         let e = env(&[]);
         let err = render("{{a}}/{{b}}/{{a}}/{{c}}", &e).unwrap_err();
         assert_eq!(err.names, vec!["a", "b", "c"]);
-        assert!(err.to_string().contains("unresolved template variable(s): a, b, c"));
+        assert!(
+            err.to_string()
+                .contains("unresolved template variable(s): a, b, c")
+        );
     }
 
     #[test]
@@ -171,19 +201,27 @@ mod tests {
     fn env_value_wins_over_dynamic_name_and_weird_names_stay_literal() {
         let e = env(&[("a.b", "dotted")]);
         assert_eq!(render("{{a.b}}", &e).unwrap(), "dotted");
-        assert_eq!(render("{{ not a name! }}", &e).unwrap(), "{{ not a name! }}");
+        assert_eq!(
+            render("{{ not a name! }}", &e).unwrap(),
+            "{{ not a name! }}"
+        );
     }
 
     #[test]
-    fn renders_header_pairs() {
+    fn holes_collects_across_fields_and_reports_each_once() {
         let e = env(&[("token", "t1")]);
+        let mut holes = Holes::default();
         let pairs = vec![
             ("Authorization".to_string(), "Bearer {{token}}".to_string()),
             ("X-Run".to_string(), "{{$uuid}}".to_string()),
         ];
-        let out = render_pairs(&pairs, &e).unwrap();
+        let out = holes.pairs(&pairs, &e);
         assert_eq!(out[0].1, "Bearer t1");
         assert_eq!(out[1].0, "X-Run");
         assert_eq!(out[1].1.len(), 32);
+
+        holes.render("{{a}} {{b}} {{a}}", &e);
+        assert!(holes.finish().is_err());
+        assert_eq!(holes.finish().unwrap_err().names, vec!["a", "b"]);
     }
 }
