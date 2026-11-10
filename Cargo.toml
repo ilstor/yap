@@ -3,7 +3,7 @@ name = "yap"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "A tiny Postman-like HTTP client: save requests to collections, resolve environments, send them, inspect responses."
+description = "Yet Another Postman: a tiny HTTP client - save requests to collections, resolve environments, send them, inspect responses."
 license = "MIT"
 
 [features]

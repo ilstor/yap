@@ -1,6 +1,6 @@
 # yap
 
-A small Postman-like HTTP client in the terminal. Save requests into
+Yet Another Postman: a small HTTP client in the terminal. Save requests into
 collections, keep secrets in environments, send them, look at what came back.
 
 No GUI, no account, no sync: your data is a handful of JSON files.

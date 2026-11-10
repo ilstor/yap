@@ -28,7 +28,7 @@ const AFTER_HELP: &str = "examples:
 #[command(
     name = "yap",
     version,
-    about = "A small Postman-like HTTP client: save requests, resolve environments, send them.",
+    about = "Yet Another Postman: a small HTTP client - save requests, resolve environments, send them.",
     after_help = AFTER_HELP
 )]
 pub(crate) struct Cli {

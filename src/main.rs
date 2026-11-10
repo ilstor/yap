@@ -1,4 +1,4 @@
-//! yap — a small Postman-like HTTP client.
+//! yap — Yet Another Postman: a small HTTP client in the terminal.
 
 mod cli;
 mod engine;
