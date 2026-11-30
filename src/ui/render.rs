@@ -235,9 +235,10 @@ fn draw_url_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
 
     if let EditMode::Url { value, cursor } = app.edit_mode() {
         let title = format!("{breadcrumb}{dirty_mark} [editing URL]");
+        let method_badge_text = format!(" {} ", entry.request.method);
         let mut spans = vec![
             Span::styled(
-                format!(" {} ", entry.request.method),
+                method_badge_text.clone(),
                 Style::default()
                     .fg(Color::Black)
                     .bg(method_color(&entry.request.method))
@@ -249,6 +250,14 @@ fn draw_url_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
         let block = Block::bordered()
             .title(format!(" {title} "))
             .border_style(Style::default().fg(Color::Yellow));
+        let inner = block.inner(area);
+        let prefix_w = (method_badge_text.chars().count() as u16).saturating_add(1);
+        hit.url_edit_text = Rect {
+            x: inner.x.saturating_add(prefix_w),
+            y: inner.y,
+            width: inner.width.saturating_sub(prefix_w),
+            height: inner.height.min(1),
+        };
         frame.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
         return;
     }
@@ -307,10 +316,18 @@ fn draw_url_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    let badge_w = (method_badge_text.chars().count() as u16).min(inner.width);
     hit.method_badge = Rect {
         x: inner.x,
         y: inner.y,
-        width: (method_badge_text.chars().count() as u16).min(inner.width),
+        width: badge_w,
+        height: inner.height.min(1),
+    };
+    let url_prefix_w = badge_w.saturating_add(1);
+    hit.url_edit_text = Rect {
+        x: inner.x.saturating_add(url_prefix_w),
+        y: inner.y,
+        width: inner.width.saturating_sub(url_prefix_w),
         height: inner.height.min(1),
     };
 
@@ -320,15 +337,41 @@ fn draw_url_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
         " Send ▸ "
     };
     let send_width = send_label.chars().count() as u16;
-    if inner.width > send_width + 10 {
+    let send_style = if app.pending() {
+        Style::default().fg(Color::Black).bg(Color::Yellow).bold()
+    } else {
+        Style::default().fg(Color::Black).bg(Color::Cyan).bold()
+    };
+
+    let save_label = " Save ";
+    let save_width = save_label.chars().count() as u16;
+
+    if app.selected_is_dirty() && inner.width > save_width + 1 + send_width + 10 {
+        let [url_inner, save_inner, _gap, send_inner] = Layout::horizontal([
+            Constraint::Min(1),
+            Constraint::Length(save_width),
+            Constraint::Length(1),
+            Constraint::Length(send_width),
+        ])
+        .areas(inner);
+        hit.save_button = save_inner;
+        hit.send_button = send_inner;
+        frame.render_widget(Paragraph::new(Line::from(spans)), url_inner);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                save_label,
+                Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
+            ))),
+            save_inner,
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(send_label, send_style))),
+            send_inner,
+        );
+    } else if inner.width > send_width + 10 {
         let [url_inner, send_inner] =
             Layout::horizontal([Constraint::Min(1), Constraint::Length(send_width)]).areas(inner);
         hit.send_button = send_inner;
-        let send_style = if app.pending() {
-            Style::default().fg(Color::Black).bg(Color::Yellow).bold()
-        } else {
-            Style::default().fg(Color::Black).bg(Color::Cyan).bold()
-        };
         frame.render_widget(Paragraph::new(Line::from(spans)), url_inner);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(send_label, send_style))),
@@ -454,6 +497,8 @@ fn draw_request(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
         let editor_height = editor_area.height as usize;
         let scroll = row.saturating_sub(editor_height.saturating_sub(1)) as u16;
+        hit.body_editor_inner = editor_area;
+        hit.body_editor_scroll = scroll as usize;
         let rendered_lines: Vec<Line<'static>> = lines
             .iter()
             .enumerate()
@@ -559,6 +604,13 @@ fn draw_request(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
             (KvTarget::Param, None) => " add param (key=value): ",
             (KvTarget::Param, Some(_)) => " edit param (key=value): ",
         };
+        let prefix_w = (label.chars().count() as u16).saturating_add(1);
+        hit.kv_edit_text = Rect {
+            x: prompt_area.x.saturating_add(prefix_w),
+            y: prompt_area.y,
+            width: prompt_area.width.saturating_sub(prefix_w),
+            height: prompt_area.height.min(1),
+        };
         let mut spans = vec![
             Span::styled(
                 label,
@@ -647,14 +699,18 @@ fn render_request_headers(entry: &Entry, selected_row: Option<usize>) -> Vec<Lin
         } => pairs.push((format!("{key} (api-key query)"), value.clone())),
     }
 
-    render_kv_rows(&pairs, "(no headers — press a to add)", selected_row)
+    render_kv_rows(
+        &pairs,
+        "(no headers — click or press a to add)",
+        selected_row,
+    )
 }
 
 fn render_request_params(entry: &Entry, selected_row: Option<usize>) -> Vec<Line<'static>> {
     let pairs = entry.all_query_params();
     render_kv_rows(
         &pairs,
-        "(no query parameters — press a to add)",
+        "(no query parameters — click or press a to add)",
         selected_row,
     )
 }
@@ -693,7 +749,7 @@ fn render_request_body(entry: &Entry) -> Vec<Line<'static>> {
 
     let Some(body) = &entry.request.body else {
         return vec![
-            Line::from("(no request body — press b to edit inline or Ctrl+E for $EDITOR)")
+            Line::from("(no request body — click or press b to edit inline, Ctrl+E for $EDITOR)")
                 .style(Style::default().fg(Color::DarkGray)),
         ];
     };
@@ -972,7 +1028,6 @@ fn draw_env_picker(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
         .title(" environments ")
         .border_style(Style::default().fg(Color::DarkGray));
     let envs_inner = envs_block.inner(envs_area);
-    hit.env_modal = Some(EnvModalHitMap { popup, envs_inner });
 
     frame.render_widget(Paragraph::new(env_lines).block(envs_block), envs_area);
 
@@ -1030,20 +1085,76 @@ fn draw_env_picker(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
         vars_area,
     );
 
+    let choose_key = " ↑↓ ";
+    let choose_txt = "choose  ";
+    let apply_key = "Enter ";
+    let apply_txt = "apply";
+    let gap = "  ";
+    let secrets_key = "s ";
+    let secrets_txt = if app.env_picker_reveal_secrets() {
+        "hide secrets"
+    } else {
+        "show secrets"
+    };
+    let close_key = "Esc ";
+    let close_txt = "close";
+
+    let mut fx = footer_area.x;
+    let max_fx = footer_area.x.saturating_add(footer_area.width);
+    fx = fx
+        .saturating_add(choose_key.chars().count() as u16)
+        .saturating_add(choose_txt.chars().count() as u16);
+
+    let apply_w = (apply_key.chars().count() + apply_txt.chars().count()) as u16;
+    let apply_button = Rect {
+        x: fx,
+        y: footer_area.y,
+        width: apply_w.min(max_fx.saturating_sub(fx)),
+        height: footer_area.height.min(1),
+    };
+    fx = fx
+        .saturating_add(apply_w)
+        .saturating_add(gap.chars().count() as u16);
+
+    let secrets_w = (secrets_key.chars().count() + secrets_txt.chars().count()) as u16;
+    let secrets_button = Rect {
+        x: fx,
+        y: footer_area.y,
+        width: secrets_w.min(max_fx.saturating_sub(fx)),
+        height: footer_area.height.min(1),
+    };
+    fx = fx
+        .saturating_add(secrets_w)
+        .saturating_add(gap.chars().count() as u16);
+
+    let close_w = (close_key.chars().count() + close_txt.chars().count()) as u16;
+    let close_button = Rect {
+        x: fx,
+        y: footer_area.y,
+        width: close_w.min(max_fx.saturating_sub(fx)),
+        height: footer_area.height.min(1),
+    };
+
+    hit.env_modal = Some(EnvModalHitMap {
+        popup,
+        envs_inner,
+        apply_button,
+        secrets_button,
+        close_button,
+    });
+
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(" ↑↓ ", Style::default().fg(Color::Cyan)),
-            Span::raw("choose  "),
-            Span::styled("Enter ", Style::default().fg(Color::Cyan)),
-            Span::raw("apply  "),
-            Span::styled("s ", Style::default().fg(Color::Cyan)),
-            Span::raw(if app.env_picker_reveal_secrets() {
-                "hide secrets  "
-            } else {
-                "show secrets  "
-            }),
-            Span::styled("Esc ", Style::default().fg(Color::Cyan)),
-            Span::raw("close"),
+            Span::styled(choose_key, Style::default().fg(Color::Cyan)),
+            Span::raw(choose_txt),
+            Span::styled(apply_key, Style::default().fg(Color::Cyan)),
+            Span::raw(apply_txt),
+            Span::raw(gap),
+            Span::styled(secrets_key, Style::default().fg(Color::Cyan)),
+            Span::raw(secrets_txt),
+            Span::raw(gap),
+            Span::styled(close_key, Style::default().fg(Color::Cyan)),
+            Span::raw(close_txt),
         ])),
         footer_area,
     );
@@ -1593,6 +1704,197 @@ mod tests {
         assert!(app.mouse_capture());
         app.handle_key(KeyCode::Char('M'), KeyModifiers::NONE);
         assert!(!app.mouse_capture());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mouse_polish_save_button_editor_cursors_empty_states_and_modal_buttons() {
+        let (mut app, dir) = app();
+
+        // 1. Dirty request shows clickable `[ Save ]` button; clicking saves and clears dirty state.
+        let (_, hit_clean) = render_with_hit(&app, 110, 28);
+        assert_eq!(hit_clean.save_button.width, 0);
+
+        app.handle_mouse(
+            mouse_click(hit_clean.method_badge.x + 1, hit_clean.method_badge.y),
+            &hit_clean,
+        );
+        assert!(app.selected_is_dirty());
+        let (dirty_text, hit_dirty) = render_with_hit(&app, 110, 28);
+        assert!(dirty_text.contains(" Save "), "{dirty_text}");
+        assert!(hit_dirty.save_button.width > 0);
+
+        app.handle_mouse(
+            mouse_click(hit_dirty.save_button.x + 1, hit_dirty.save_button.y),
+            &hit_dirty,
+        );
+        assert!(!app.selected_is_dirty());
+        let (_, hit_saved) = render_with_hit(&app, 110, 28);
+        assert_eq!(hit_saved.save_button.width, 0);
+
+        // 2. Clicking URL bar opens URL editor and positions cursor at clicked column;
+        //    clicking again inside URL editor repositions the cursor.
+        app.handle_mouse(
+            mouse_click(hit_saved.url_edit_text.x + 5, hit_saved.url_edit_text.y),
+            &hit_saved,
+        );
+        assert!(matches!(app.edit_mode(), EditMode::Url { cursor: 5, .. }));
+        let (_, hit_url_edit) = render_with_hit(&app, 110, 28);
+        app.handle_mouse(
+            mouse_click(
+                hit_url_edit.url_edit_text.x + 2,
+                hit_url_edit.url_edit_text.y,
+            ),
+            &hit_url_edit,
+        );
+        assert!(matches!(app.edit_mode(), EditMode::Url { cursor: 2, .. }));
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+        // 3. Clicking empty-state prompts in Headers, Params, and Body opens inline add/edit.
+        // `list users` has no headers, no params, and no body.
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        app.handle_mouse(
+            mouse_click(hit.request_inner.x + 2, hit.request_inner.y),
+            &hit,
+        );
+        assert!(matches!(
+            app.edit_mode(),
+            EditMode::Kv {
+                target: KvTarget::Header,
+                row: None,
+                ..
+            }
+        ));
+        // Type into KV prompt, then click inside KV text to reposition cursor.
+        for ch in "X-Test: 1".chars() {
+            app.handle_key(KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        let (_, hit_kv) = render_with_hit(&app, 110, 28);
+        app.handle_mouse(
+            mouse_click(hit_kv.kv_edit_text.x + 3, hit_kv.kv_edit_text.y),
+            &hit_kv,
+        );
+        assert!(matches!(app.edit_mode(), EditMode::Kv { cursor: 3, .. }));
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+        // Switch to Params tab and click empty row 0 -> opens add param prompt.
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        let params_tab = hit
+            .request_tabs
+            .iter()
+            .find(|(_, tab)| *tab == RequestTab::Params)
+            .unwrap()
+            .0;
+        app.handle_mouse(mouse_click(params_tab.x + 1, params_tab.y), &hit);
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        app.handle_mouse(
+            mouse_click(hit.request_inner.x + 2, hit.request_inner.y),
+            &hit,
+        );
+        assert!(matches!(
+            app.edit_mode(),
+            EditMode::Kv {
+                target: KvTarget::Param,
+                row: None,
+                ..
+            }
+        ));
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+        // Switch to `create user` (has JSON body), switch to Body tab, click once while
+        // focused on Request pane to open inline body editor, then click to position cursor.
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        app.handle_mouse(
+            mouse_click(hit.list_inner.x + 2, hit.list_inner.y + 2),
+            &hit,
+        );
+        assert_eq!(app.selected_entry().unwrap().request.name, "create user");
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        let body_tab = hit
+            .request_tabs
+            .iter()
+            .find(|(_, tab)| *tab == RequestTab::Body)
+            .unwrap()
+            .0;
+        app.handle_mouse(mouse_click(body_tab.x + 1, body_tab.y), &hit);
+        assert_eq!(app.focus(), Pane::Request);
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        app.handle_mouse(
+            mouse_click(hit.request_inner.x + 2, hit.request_inner.y),
+            &hit,
+        );
+        assert!(matches!(app.edit_mode(), EditMode::Body { .. }));
+
+        // Insert a second line, then click line 1 column 2 (accounting for 6-col gutter).
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        for ch in "hello".chars() {
+            app.handle_key(KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        let (_, hit_body) = render_with_hit(&app, 110, 28);
+        app.handle_mouse(
+            mouse_click(
+                hit_body.body_editor_inner.x + 6 + 2,
+                hit_body.body_editor_inner.y + 1,
+            ),
+            &hit_body,
+        );
+        assert!(matches!(
+            app.edit_mode(),
+            EditMode::Body { row: 1, col: 2, .. }
+        ));
+        // Scroll wheel inside body editor moves cursor up to row 0.
+        app.handle_mouse(
+            mouse_scroll(
+                hit_body.body_editor_inner.x + 2,
+                hit_body.body_editor_inner.y,
+                false,
+            ),
+            &hit_body,
+        );
+        assert!(matches!(app.edit_mode(), EditMode::Body { row: 0, .. }));
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+        // 4. Environment Switcher modal footer buttons: secrets toggle, Apply, and Close.
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        app.handle_mouse(mouse_click(hit.env_badge.x + 1, hit.env_badge.y), &hit);
+        assert!(app.env_picker_open());
+
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        let modal = hit.env_modal.as_ref().unwrap();
+        assert!(!app.env_picker_reveal_secrets());
+        app.handle_mouse(
+            mouse_click(modal.secrets_button.x + 1, modal.secrets_button.y),
+            &hit,
+        );
+        assert!(app.env_picker_reveal_secrets());
+        assert!(app.env_picker_open());
+
+        // Highlight `dev` (row 1), then click `Enter apply` footer button.
+        app.handle_mouse(
+            mouse_click(modal.envs_inner.x + 1, modal.envs_inner.y + 1),
+            &hit,
+        );
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        let modal = hit.env_modal.as_ref().unwrap();
+        app.handle_mouse(
+            mouse_click(modal.apply_button.x + 1, modal.apply_button.y),
+            &hit,
+        );
+        assert!(!app.env_picker_open());
+        assert_eq!(app.env_name(), Some("dev"));
+
+        // Reopen modal and click `Esc close` footer button.
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        app.handle_mouse(mouse_click(hit.env_badge.x + 1, hit.env_badge.y), &hit);
+        assert!(app.env_picker_open());
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        let modal = hit.env_modal.as_ref().unwrap();
+        app.handle_mouse(
+            mouse_click(modal.close_button.x + 1, modal.close_button.y),
+            &hit,
+        );
+        assert!(!app.env_picker_open());
 
         std::fs::remove_dir_all(&dir).ok();
     }

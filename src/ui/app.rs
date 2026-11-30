@@ -10,7 +10,7 @@ use ratatui::layout::Rect;
 use crate::engine::{self, PreparedRequest};
 use crate::fmt;
 use crate::http_file::{BodyFile, EnvEntry};
-use crate::model::{Body, BodyLang, Environment, Header, RequestDef, ResponseRecord};
+use crate::model::{Auth, Body, BodyLang, Environment, Header, RequestDef, ResponseRecord};
 use crate::store::Store;
 use crate::workspace::{TargetIndex, Workspace};
 
@@ -230,11 +230,16 @@ pub struct HitMap {
     pub list_inner: Rect,
     pub list_scroll_offset: usize,
     pub url_area: Rect,
+    pub url_edit_text: Rect,
     pub method_badge: Rect,
+    pub save_button: Rect,
     pub send_button: Rect,
     pub request_area: Rect,
     pub request_inner: Rect,
     pub request_scroll_offset: usize,
+    pub kv_edit_text: Rect,
+    pub body_editor_inner: Rect,
+    pub body_editor_scroll: usize,
     pub request_tabs: Vec<(Rect, RequestTab)>,
     pub response_area: Rect,
     pub response_tabs: Vec<(Rect, ResponseTab)>,
@@ -245,6 +250,9 @@ pub struct HitMap {
 pub struct EnvModalHitMap {
     pub popup: Rect,
     pub envs_inner: Rect,
+    pub apply_button: Rect,
+    pub secrets_button: Rect,
+    pub close_button: Rect,
 }
 
 fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
@@ -1676,7 +1684,19 @@ impl App {
                                     self.env_picker_cursor = idx;
                                 }
                             }
-                        } else if !rect_contains(modal.popup, col, row) {
+                        } else if rect_contains(modal.apply_button, col, row) {
+                            let target = if self.env_picker_cursor == 0 {
+                                None
+                            } else {
+                                Some(self.env_picker_cursor - 1)
+                            };
+                            self.env_picker_open = false;
+                            self.select_environment(target);
+                        } else if rect_contains(modal.secrets_button, col, row) {
+                            self.env_picker_reveal_secrets = !self.env_picker_reveal_secrets;
+                        } else if rect_contains(modal.close_button, col, row)
+                            || !rect_contains(modal.popup, col, row)
+                        {
                             self.env_picker_open = false;
                         }
                     } else {
@@ -1702,12 +1722,51 @@ impl App {
             _ => return,
         }
 
-        // Clicking outside an active editor exits it cleanly before handling the click.
+        // Clicking inside an active editor repositions the cursor; clicking outside exits cleanly.
         if !matches!(self.edit, EditMode::None) {
-            let inside_active_editor = match &self.edit {
-                EditMode::Url { .. } => rect_contains(hit.url_area, col, row),
-                EditMode::Kv { .. } | EditMode::Body { .. } => {
-                    rect_contains(hit.request_area, col, row)
+            let inside_active_editor = match &mut self.edit {
+                EditMode::Url { value, cursor } => {
+                    if rect_contains(hit.url_area, col, row) {
+                        if hit.url_edit_text.height > 0 && row == hit.url_edit_text.y {
+                            let target = col.saturating_sub(hit.url_edit_text.x) as usize;
+                            *cursor = target.min(value.chars().count());
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                EditMode::Kv { value, cursor, .. } => {
+                    if rect_contains(hit.request_area, col, row) {
+                        if hit.kv_edit_text.height > 0 && row == hit.kv_edit_text.y {
+                            let target = col.saturating_sub(hit.kv_edit_text.x) as usize;
+                            *cursor = target.min(value.chars().count());
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                EditMode::Body {
+                    lines,
+                    row: ed_row,
+                    col: ed_col,
+                } => {
+                    if rect_contains(hit.request_area, col, row) {
+                        if rect_contains(hit.body_editor_inner, col, row) && !lines.is_empty() {
+                            let target_row = (hit.body_editor_scroll
+                                + (row - hit.body_editor_inner.y) as usize)
+                                .min(lines.len() - 1);
+                            // Line-number gutter is `"123 │ "` (6 columns wide).
+                            let text_x = hit.body_editor_inner.x.saturating_add(6);
+                            let target_col = col.saturating_sub(text_x) as usize;
+                            *ed_row = target_row;
+                            *ed_col = target_col.min(lines[target_row].chars().count());
+                        }
+                        true
+                    } else {
+                        false
+                    }
                 }
                 EditMode::None => false,
             };
@@ -1731,16 +1790,26 @@ impl App {
             return;
         }
 
-        // 2. Method / URL bar: Send button, Method cycle, or inline URL editor.
+        // 2. Method / URL bar: Send button, Save button, Method cycle, or inline URL editor.
         if rect_contains(hit.url_area, col, row) {
             if rect_contains(hit.send_button, col, row) {
                 if self.selected_entry_index().is_some() {
                     self.run_requested = true;
                 }
+            } else if rect_contains(hit.save_button, col, row) {
+                self.save_selected();
             } else if rect_contains(hit.method_badge, col, row) {
                 self.cycle_method();
             } else {
                 self.start_url_edit();
+                if self.request_tab != RequestTab::Resolved
+                    && hit.url_edit_text.height > 0
+                    && row == hit.url_edit_text.y
+                    && let EditMode::Url { value, cursor } = &mut self.edit
+                {
+                    let target = col.saturating_sub(hit.url_edit_text.x) as usize;
+                    *cursor = target.min(value.chars().count());
+                }
             }
             return;
         }
@@ -1755,7 +1824,7 @@ impl App {
             return;
         }
 
-        // 4. Request pane: focus Request, switch tabs, or select/edit a Header/Param row.
+        // 4. Request pane: focus Request, switch tabs, or select/edit rows & empty states.
         if rect_contains(hit.request_area, col, row) {
             let was_focused = self.focus == Pane::Request;
             self.focus = Pane::Request;
@@ -1769,8 +1838,15 @@ impl App {
                 let clicked_row = hit.request_scroll_offset + (row - hit.request_inner.y) as usize;
                 match self.request_tab {
                     RequestTab::Headers => {
-                        let len = self.selected_entry().map_or(0, |e| e.request.headers.len());
-                        if clicked_row < len {
+                        let (len, has_auth) = self.selected_entry().map_or((0, false), |e| {
+                            (
+                                e.request.headers.len(),
+                                !matches!(e.request.auth, Auth::None),
+                            )
+                        });
+                        if len == 0 && !has_auth && clicked_row == 0 {
+                            self.start_add_for_current_tab();
+                        } else if clicked_row < len {
                             if was_focused && self.header_cursor == clicked_row {
                                 self.start_edit_for_current_tab();
                             } else {
@@ -1782,7 +1858,9 @@ impl App {
                         let len = self
                             .selected_entry()
                             .map_or(0, |e| e.all_query_params().len());
-                        if clicked_row < len {
+                        if len == 0 && clicked_row == 0 {
+                            self.start_add_for_current_tab();
+                        } else if clicked_row < len {
                             if was_focused && self.param_cursor == clicked_row {
                                 self.start_edit_for_current_tab();
                             } else {
@@ -1790,7 +1868,15 @@ impl App {
                             }
                         }
                     }
-                    RequestTab::Body | RequestTab::Resolved => {}
+                    RequestTab::Body => {
+                        let is_empty_body = self
+                            .selected_entry()
+                            .is_some_and(|e| e.request.body.is_none() && e.body_file.is_none());
+                        if was_focused || (is_empty_body && clicked_row == 0) {
+                            self.start_body_edit();
+                        }
+                    }
+                    RequestTab::Resolved => {}
                 }
             }
             return;
@@ -1810,6 +1896,20 @@ impl App {
     }
 
     fn handle_mouse_scroll(&mut self, col: u16, row: u16, dir: isize, hit: &HitMap) {
+        if rect_contains(hit.request_area, col, row)
+            && let EditMode::Body {
+                lines,
+                row: ed_row,
+                col: ed_col,
+            } = &mut self.edit
+        {
+            if !lines.is_empty() {
+                let next = (*ed_row as isize + dir).clamp(0, (lines.len() - 1) as isize) as usize;
+                *ed_row = next;
+                *ed_col = (*ed_col).min(lines[*ed_row].chars().count());
+            }
+            return;
+        }
         if rect_contains(hit.list_area, col, row) {
             self.move_selection(dir);
         } else if rect_contains(hit.request_area, col, row) {
