@@ -390,13 +390,34 @@ impl Workspace {
         env_name: Option<&str>,
         override_request: impl FnOnce(&mut RequestDef) -> Result<()>,
     ) -> Result<PreparedRequest> {
+        let mut request = self.http_request(index).request.clone();
+        override_request(&mut request)?;
+        self.prepare_with_request(index, request, env_name)
+    }
+
+    /// Prepare a workspace request using an in-memory edited [`RequestDef`]
+    /// (for example unsaved edits in the TUI) while keeping the file's
+    /// `@var` declarations, environment hierarchy, and fallback `< ./file`
+    /// external body reference intact.
+    pub fn prepare_edited_request(
+        &self,
+        index: TargetIndex,
+        request: &RequestDef,
+        env_name: Option<&str>,
+    ) -> Result<PreparedRequest> {
+        self.prepare_with_request(index, request.clone(), env_name)
+    }
+
+    fn prepare_with_request(
+        &self,
+        index: TargetIndex,
+        mut request: RequestDef,
+        env_name: Option<&str>,
+    ) -> Result<PreparedRequest> {
         let file = self.file(index);
         let http_req = self.http_request(index);
-        let mut request = http_req.request.clone();
 
-        override_request(&mut request)?;
-
-        // Load external `< ./file` / `<@ ./file` body if caller didn't override the body.
+        // Load external `< ./file` / `<@ ./file` body if no inline body was provided.
         let mut render_body = true;
         if request.body.is_none()
             && let Some(body_file) = &http_req.body_file
@@ -428,6 +449,23 @@ impl Workspace {
             engine::prepare_raw_body(&request, &env)?
         };
         Ok(prepared)
+    }
+
+    /// Persist an edited [`RequestDef`] back into its originating `.http` file
+    /// using span-preserving serialization, then re-parse that file so line
+    /// spans stay accurate for subsequent saves.
+    pub fn save_request(&mut self, index: TargetIndex, updated: &RequestDef) -> Result<PathBuf> {
+        let path = self.file(index).path.clone();
+        let mut http_req = self.http_request(index).clone();
+        http_req.request = updated.clone();
+        if updated.body.is_some() {
+            // An explicit inline body replaces any previous `< ./file` directive.
+            http_req.body_file = None;
+        }
+        http_file::save_http_request(&path, &http_req)?;
+        let reparsed = http_file::load_http_file(&path)?;
+        self.collections[index.collection].files[index.file].parsed = reparsed;
+        Ok(path)
     }
 }
 
@@ -768,5 +806,130 @@ Content-Type: application/json
         assert_eq!(prepared.url, "http://127.0.0.1:8080/ping");
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn prepare_edited_request_and_save_request_round_trip_with_aligned_spans() {
+        let root = temp_workspace();
+        fs::write(
+            root.join(PUBLIC_ENV_FILE),
+            r#"{"dev": {"host": "https://dev.test"}}"#,
+        )
+        .unwrap();
+        let file_path = root.join("users.http");
+        fs::write(
+            &file_path,
+            "\
+@version = v1
+
+### First
+GET {{host}}/{{version}}/users
+Accept: application/json
+
+### Second
+POST {{host}}/{{version}}/users
+Content-Type: application/json
+
+{\"name\": \"Ada\"}
+",
+        )
+        .unwrap();
+
+        let mut ws = Workspace::load(&root).unwrap();
+        let first_idx = ws.find_target("First", None).unwrap();
+        let second_idx = ws.find_target("Second", None).unwrap();
+
+        // Unsaved in-memory edits resolve immediately via prepare_edited_request.
+        let mut edited_first = ws.http_request(first_idx).request.clone();
+        edited_first.url = "{{host}}/{{version}}/members".into();
+        edited_first.headers.push(crate::model::Header {
+            name: "X-Custom".into(),
+            value: "1".into(),
+        });
+        let preview = ws
+            .prepare_edited_request(first_idx, &edited_first, Some("dev"))
+            .unwrap();
+        assert_eq!(preview.url, "https://dev.test/v1/members");
+        assert!(
+            preview
+                .headers
+                .iter()
+                .any(|h| h.name == "X-Custom" && h.value == "1")
+        );
+
+        // Save first request (grows by 1 line), then save second request using updated spans.
+        ws.save_request(first_idx, &edited_first).unwrap();
+
+        let mut edited_second = ws.http_request(second_idx).request.clone();
+        edited_second.method = "PUT".into();
+        edited_second.body = Some(Body {
+            lang: BodyLang::Json,
+            content: "{\n  \"name\": \"Grace\"\n}".into(),
+        });
+        ws.save_request(second_idx, &edited_second).unwrap();
+
+        let disk = fs::read_to_string(&file_path).unwrap();
+        assert!(disk.contains("@version = v1"), "{disk}");
+        assert!(disk.contains("GET {{host}}/{{version}}/members"), "{disk}");
+        assert!(disk.contains("X-Custom: 1"), "{disk}");
+        assert!(disk.contains("PUT {{host}}/{{version}}/users"), "{disk}");
+        assert!(disk.contains("\"name\": \"Grace\""), "{disk}");
+
+        // Reloading from disk matches both edits cleanly.
+        let reloaded = Workspace::load(&root).unwrap();
+        assert_eq!(reloaded.request_count(), 2);
+        assert_eq!(
+            reloaded.http_request(first_idx).request.url,
+            "{{host}}/{{version}}/members"
+        );
+        assert_eq!(reloaded.http_request(second_idx).request.method, "PUT");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn sample_http_workspace_loads_and_resolves_every_request() {
+        let sample_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/http-sample");
+        let ws = Workspace::load(&sample_root).expect("sample workspace loads");
+        let col_names: Vec<&str> = ws.collections.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(col_names, vec!["auth", "httpbin", "orders", "users"]);
+
+        let envs = ws.all_envs().unwrap();
+        assert_eq!(envs.names(), vec!["demo", "local", "staging"]);
+        assert!(envs.warnings.is_empty(), "{:?}", envs.warnings);
+
+        let mut total = 0;
+        for (ci, col) in ws.collections.iter().enumerate() {
+            for (fi, file) in col.files.iter().enumerate() {
+                assert!(
+                    file.parsed.warnings.is_empty(),
+                    "unexpected warnings in {}: {:?}",
+                    file.name,
+                    file.parsed.warnings
+                );
+                for ri in 0..file.parsed.requests.len() {
+                    let idx = TargetIndex {
+                        collection: ci,
+                        file: fi,
+                        request: ri,
+                    };
+                    let prepared = ws
+                        .prepare_request(idx, Some("demo"), |_| Ok(()))
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "failed to prepare {}/{}/{}: {e}",
+                                col.name, file.name, file.parsed.requests[ri].request.name
+                            )
+                        });
+                    assert!(
+                        !prepared.url.contains("{{"),
+                        "unresolved var in {}",
+                        prepared.url
+                    );
+                    total += 1;
+                }
+            }
+        }
+        assert!(total >= 15, "expected rich sample suite, got {total}");
     }
 }

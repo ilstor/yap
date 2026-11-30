@@ -57,6 +57,8 @@ pub struct BodyFile {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HttpRequest {
     pub request: RequestDef,
+    /// Whether this request block started with a `###` separator line.
+    pub has_separator: bool,
     /// 1-indexed inclusive line span in the source `.http` file.
     pub line_start: usize,
     pub line_end: usize,
@@ -258,6 +260,7 @@ fn parse_chunk(chunk: Chunk<'_>, is_first_chunk: bool, file: &mut HttpFile) {
     let lines = &chunk.lines;
 
     let mut variables: Vec<(String, String)> = Vec::new();
+    let mut last_var_line: Option<usize> = None;
     let mut pre_scripts: Vec<String> = Vec::new();
     let mut explicit_name: Option<String> = None;
     let mut follow_redirects = true;
@@ -304,6 +307,7 @@ fn parse_chunk(chunk: Chunk<'_>, is_first_chunk: bool, file: &mut HttpFile) {
 
         if let Some((k, v)) = parse_variable_decl(trimmed) {
             variables.push((k, v));
+            last_var_line = Some(line_no);
             i += 1;
             continue;
         }
@@ -491,17 +495,28 @@ fn parse_chunk(chunk: Chunk<'_>, is_first_chunk: bool, file: &mut HttpFile) {
 
     // If top-level variables existed in chunk 0 *before* the first request (no
     // `###` between them), store them in `file.variables` so subsequent requests
-    // in the same file also inherit them.
-    let req_variables = if is_first_chunk && !chunk.has_separator && file.requests.is_empty() {
-        file.variables.extend(variables);
-        Vec::new()
-    } else {
-        variables
-    };
+    // in the same file also inherit them, and start the request's span after
+    // those declarations so saving the request preserves them verbatim.
+    let (req_variables, line_start) =
+        if is_first_chunk && !chunk.has_separator && file.requests.is_empty() {
+            file.variables.extend(variables);
+            let adjusted = match last_var_line {
+                Some(vl) => lines
+                    .iter()
+                    .find(|(ln, raw)| *ln > vl && !raw.trim().is_empty())
+                    .map(|(ln, _)| *ln)
+                    .unwrap_or(req_line_no),
+                None => chunk.line_start,
+            };
+            (Vec::new(), adjusted)
+        } else {
+            (variables, chunk.line_start)
+        };
 
     file.requests.push(HttpRequest {
         request: req,
-        line_start: chunk.line_start,
+        has_separator: chunk.has_separator,
+        line_start,
         line_end: chunk.line_end,
         variables: req_variables,
         body_file,
@@ -888,6 +903,151 @@ fn scalar_to_string(val: &Value) -> Option<String> {
     }
 }
 
+// ---- span-preserving serialization -----------------------------------------
+
+/// Format a single [`HttpRequest`] back into JetBrains `.http` syntax,
+/// preserving directives, block `@var` declarations, pre/post scripts,
+/// response redirects, and external `< ./file` bodies.
+pub fn format_request_block(http_req: &HttpRequest) -> String {
+    let req = &http_req.request;
+    let mut lines: Vec<String> = Vec::new();
+
+    if http_req.has_separator {
+        if req.name.trim().is_empty() {
+            lines.push("###".to_string());
+        } else {
+            lines.push(format!("### {}", req.name.trim()));
+        }
+    }
+
+    if !req.follow_redirects {
+        lines.push("# @no-redirect".to_string());
+    }
+    if req.timeout_ms != 30_000 {
+        lines.push(format!("# @timeout {}", req.timeout_ms));
+    }
+
+    for (k, v) in &http_req.variables {
+        lines.push(format!("@{k} = {v}"));
+    }
+    for script in &http_req.pre_scripts {
+        lines.push(script.clone());
+    }
+
+    lines.push(format!("{} {}", req.method.trim(), req.url.trim()));
+
+    let mut has_query = req.url.contains('?');
+    for (k, v) in &req.query {
+        let prefix = if has_query { '&' } else { '?' };
+        has_query = true;
+        if v.is_empty() {
+            lines.push(format!("  {prefix}{k}"));
+        } else {
+            lines.push(format!("  {prefix}{k}={v}"));
+        }
+    }
+
+    for header in &req.headers {
+        lines.push(format!("{}: {}", header.name, header.value));
+    }
+
+    let mut wrote_body = false;
+    if let Some(body) = &req.body {
+        if !body.content.is_empty() {
+            lines.push(String::new());
+            lines.push(body.content.clone());
+            wrote_body = true;
+        }
+    } else if let Some(bf) = &http_req.body_file {
+        lines.push(String::new());
+        let prefix = if bf.resolve_variables { "<@" } else { "<" };
+        lines.push(format!("{prefix} {}", bf.path.display()));
+        wrote_body = true;
+    }
+
+    if !http_req.post_scripts.is_empty() || !http_req.response_redirects.is_empty() {
+        if wrote_body {
+            lines.push(String::new());
+        }
+        for script in &http_req.post_scripts {
+            lines.push(script.clone());
+        }
+        for redir in &http_req.response_redirects {
+            lines.push(redir.clone());
+        }
+    }
+
+    lines.join("\n")
+}
+
+/// Replace only the line span `http_req.line_start..=http_req.line_end` inside
+/// `original`, leaving all other requests, comments, and top-level variables
+/// untouched and preserving `\r\n` vs `\n` line endings.
+pub fn replace_request_in_str(original: &str, http_req: &HttpRequest) -> String {
+    let eol = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let has_bom = original.starts_with('\u{feff}');
+    let body = original.strip_prefix('\u{feff}').unwrap_or(original);
+    let raw_lines: Vec<&str> = body.lines().collect();
+
+    let start_idx = http_req.line_start.saturating_sub(1).min(raw_lines.len());
+    let end_idx = http_req.line_end.min(raw_lines.len());
+
+    let replacement = format_request_block(http_req);
+    let mut out_lines: Vec<String> = Vec::new();
+
+    for line in &raw_lines[..start_idx] {
+        out_lines.push((*line).to_string());
+    }
+    for line in replacement.lines() {
+        out_lines.push(line.to_string());
+    }
+
+    // Preserve a single blank line before the next `###` section if one follows.
+    if end_idx < raw_lines.len()
+        && !out_lines.last().is_some_and(|l| l.trim().is_empty())
+        && !raw_lines[end_idx].trim().is_empty()
+    {
+        out_lines.push(String::new());
+    }
+    for line in &raw_lines[end_idx..] {
+        out_lines.push((*line).to_string());
+    }
+
+    let mut result = String::new();
+    if has_bom {
+        result.push('\u{feff}');
+    }
+    result.push_str(&out_lines.join(eol));
+    if original.ends_with('\n') || !result.is_empty() {
+        result.push_str(eol);
+    }
+    result
+}
+
+/// Atomically save an updated [`HttpRequest`] back into its `.http` file on disk.
+pub fn save_http_request(path: &Path, http_req: &HttpRequest) -> Result<()> {
+    let display = path.display().to_string();
+    let original = fs::read_to_string(path).map_err(|source| HttpFileError::Io {
+        path: display.clone(),
+        source,
+    })?;
+    let updated = replace_request_in_str(&original, http_req);
+    crate::store::write_atomic(path, updated.as_bytes()).map_err(|err| match err {
+        crate::store::StoreError::Io(source) => HttpFileError::Io {
+            path: display,
+            source,
+        },
+        other => HttpFileError::Io {
+            path: display,
+            source: std::io::Error::other(other.to_string()),
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1222,5 +1382,85 @@ GET https://api.test/{{a}}/{{b}}
             file.variables_for(1),
             vec![("a".into(), "1".into()), ("b".into(), "2".into())]
         );
+    }
+
+    #[test]
+    fn span_preserving_save_keeps_vars_scripts_and_sibling_requests_intact() {
+        let original = "\
+@host = https://api.test
+
+### First
+# @no-redirect
+GET {{host}}/first
+Accept: application/json
+
+> {%
+  client.assert(response.status === 200);
+%}
+
+### Second
+POST {{host}}/second
+Content-Type: application/json
+
+{\"unchanged\": true}
+";
+        let file = parse_http_file(original);
+        let mut edited = file.requests[0].clone();
+        edited.request.method = "POST".into();
+        edited.request.url = "{{host}}/updated".into();
+        edited.request.headers.push(Header {
+            name: "X-Custom".into(),
+            value: "42".into(),
+        });
+        edited.request.body = Some(Body {
+            lang: BodyLang::Json,
+            content: "{\n  \"hello\": \"world\"\n}".into(),
+        });
+
+        let rewritten = replace_request_in_str(original, &edited);
+        assert!(
+            rewritten.contains("@host = https://api.test"),
+            "{rewritten}"
+        );
+        assert!(rewritten.contains("# @no-redirect"), "{rewritten}");
+        assert!(
+            rewritten.contains("client.assert(response.status === 200);"),
+            "{rewritten}"
+        );
+        assert!(rewritten.contains("{\"unchanged\": true}"), "{rewritten}");
+
+        let reparsed = parse_http_file(&rewritten);
+        assert_eq!(reparsed.requests.len(), 2);
+        assert_eq!(
+            reparsed.variables,
+            vec![("host".into(), "https://api.test".into())]
+        );
+        assert_eq!(reparsed.requests[0].request.method, "POST");
+        assert_eq!(reparsed.requests[0].request.url, "{{host}}/updated");
+        assert_eq!(reparsed.requests[0].request.headers.len(), 2);
+        assert!(reparsed.requests[0].has_scripts());
+        assert_eq!(reparsed.requests[1].request.name, "Second");
+        assert_eq!(
+            reparsed.requests[1].request.body.as_ref().unwrap().content,
+            "{\"unchanged\": true}"
+        );
+    }
+
+    #[test]
+    fn saving_first_request_without_separator_preserves_top_level_vars() {
+        let original = "@host = https://api.test\r\n\r\nGET {{host}}/ping\r\nAccept: */*\r\n";
+        let file = parse_http_file(original);
+        let mut edited = file.requests[0].clone();
+        edited.request.url = "{{host}}/health".into();
+
+        let rewritten = replace_request_in_str(original, &edited);
+        assert!(rewritten.contains("\r\n"), "preserves CRLF");
+        assert!(rewritten.starts_with("@host = https://api.test\r\n"));
+        let reparsed = parse_http_file(&rewritten);
+        assert_eq!(
+            reparsed.variables,
+            vec![("host".into(), "https://api.test".into())]
+        );
+        assert_eq!(reparsed.requests[0].request.url, "{{host}}/health");
     }
 }

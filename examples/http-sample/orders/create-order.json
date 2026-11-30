@@ -1,0 +1,17 @@
+{
+  "buyer": "{{buyer_name}}",
+  "apiVersion": "{{api_version}}",
+  "items": [
+    {
+      "sku": "YAP-TUI-001",
+      "qty": 2,
+      "unitPrice": 19.5
+    },
+    {
+      "sku": "HTTP-FILE-002",
+      "qty": 1,
+      "unitPrice": 42.0
+    }
+  ],
+  "notes": "Loaded via <@ ./create-order.json"
+}

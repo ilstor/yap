@@ -112,6 +112,17 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io
             }
         }
 
+        if let Some((content, ext)) = app.take_editor_request() {
+            ratatui::restore();
+            let edit_result = run_external_editor(&content, &ext);
+            *terminal = ratatui::try_init()?;
+            match edit_result {
+                Ok(updated) => app.apply_edited_body(updated),
+                Err(error) => app.note(&format!("editor failed: {error}")),
+            }
+            continue;
+        }
+
         if event::poll(TICK)?
             && let Event::Key(key) = event::read()?
         {
@@ -122,4 +133,45 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io
             }
         }
     }
+}
+
+fn run_external_editor(content: &str, ext: &str) -> std::io::Result<String> {
+    let temp_path = std::env::temp_dir().join(format!("yap-body-{}.{ext}", uuid::Uuid::new_v4()));
+    std::fs::write(&temp_path, content)?;
+
+    let editor_cmd = std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("EDITOR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "notepad".to_string()
+            } else {
+                "vi".to_string()
+            }
+        });
+
+    let mut parts = editor_cmd.split_whitespace();
+    let program = parts.next().unwrap_or("vi");
+    let args: Vec<&str> = parts.collect();
+
+    let status = std::process::Command::new(program)
+        .args(&args)
+        .arg(&temp_path)
+        .status();
+
+    let read_result = match status {
+        Ok(s) if s.success() => std::fs::read_to_string(&temp_path),
+        Ok(s) => Err(std::io::Error::other(format!(
+            "`{program}` exited with status {s}"
+        ))),
+        Err(err) => Err(err),
+    };
+
+    let _ = std::fs::remove_file(&temp_path);
+    read_result
 }

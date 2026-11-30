@@ -1,0 +1,10 @@
+### List user posts
+GET {{base_url}}/posts?userId={{user_id}}
+Accept: application/json
+X-Client: {{app_name}}
+
+### Audit user todos
+GET {{base_url}}/users/{{user_id}}/todos
+  ?completed=false
+Accept: application/json
+Authorization: Bearer {{auth_token}}

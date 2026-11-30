@@ -1,0 +1,30 @@
+### Inspect GET request
+GET {{httpbin}}/get
+  ?app={{app_name}}
+  &version={{api_version}}
+Accept: application/json
+X-Api-Key: {{api_key}}
+
+### Echo JSON payload
+POST {{httpbin}}/post
+Content-Type: application/json
+X-Client: {{app_name}}
+
+{
+  "greeting": "Hello from yap!",
+  "buyer": "{{buyer_name}}",
+  "tags": ["tui", "http-file", "rust"]
+}
+
+### Inspect request headers
+GET {{httpbin}}/headers
+Authorization: Bearer {{auth_token}}
+X-Custom-Header: demo-value
+
+### Teapot status (418)
+GET {{httpbin}}/status/418
+Accept: text/plain
+
+### Delayed response (1s)
+GET {{httpbin}}/delay/1
+Accept: application/json

@@ -3,7 +3,7 @@
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
-use super::app::{App, Entry, Pane, RequestTab, ResponseTab, RowKind};
+use super::app::{App, EditMode, Entry, KvTarget, Pane, RequestTab, ResponseTab, RowKind};
 use crate::fmt;
 use crate::model::{Auth, AuthLocation, BodyKind, BodyLang, ResponseRecord};
 
@@ -60,6 +60,32 @@ fn method_color(method: &str) -> Color {
         "DELETE" => Color::Red,
         _ => Color::Cyan,
     }
+}
+
+fn cursor_spans(text: &str, cursor: usize) -> Vec<Span<'static>> {
+    let chars: Vec<char> = text.chars().collect();
+    let cursor = cursor.min(chars.len());
+    let before: String = chars[..cursor].iter().collect();
+    let (at, after) = if cursor < chars.len() {
+        (
+            chars[cursor].to_string(),
+            chars[cursor + 1..].iter().collect::<String>(),
+        )
+    } else {
+        (" ".to_string(), String::new())
+    };
+    let mut spans = Vec::new();
+    if !before.is_empty() {
+        spans.push(Span::raw(before));
+    }
+    spans.push(Span::styled(
+        at,
+        Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
+    ));
+    if !after.is_empty() {
+        spans.push(Span::raw(after));
+    }
+    spans
 }
 
 fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect) {
@@ -138,6 +164,12 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
                     ),
                     Span::styled(row.label.clone(), name_style),
                 ];
+                if row.dirty {
+                    spans.push(Span::styled(
+                        " *",
+                        Style::default().fg(Color::Yellow).bold(),
+                    ));
+                }
                 if row.has_scripts {
                     spans.push(Span::styled(" [js]", Style::default().fg(Color::DarkGray)));
                 }
@@ -187,10 +219,32 @@ fn draw_url_bar(frame: &mut Frame, app: &App, area: Rect) {
         Some(file) => format!("{} / {} · {}", entry.collection, file, entry.request.name),
         None => format!("{} · {}", entry.collection, entry.request.name),
     };
+    let dirty_mark = if app.selected_is_dirty() { " *" } else { "" };
+
+    if let EditMode::Url { value, cursor } = app.edit_mode() {
+        let title = format!("{breadcrumb}{dirty_mark} [editing URL]");
+        let mut spans = vec![
+            Span::styled(
+                format!(" {} ", entry.request.method),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(method_color(&entry.request.method))
+                    .bold(),
+            ),
+            Span::raw(" "),
+        ];
+        spans.extend(cursor_spans(value, *cursor));
+        let block = Block::bordered()
+            .title(format!(" {title} "))
+            .border_style(Style::default().fg(Color::Yellow));
+        frame.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
+        return;
+    }
+
     let title = if entry.script_count > 0 {
-        format!("{breadcrumb} (scripts ignored)")
+        format!("{breadcrumb}{dirty_mark} (scripts ignored)")
     } else {
-        breadcrumb
+        format!("{breadcrumb}{dirty_mark}")
     };
 
     let (method, url_display, resolved_err) = match app.request_tab() {
@@ -320,7 +374,10 @@ fn draw_request(frame: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
 
-    let border_style = if focused(app, Pane::Request) {
+    let editing_in_request = matches!(app.edit_mode(), EditMode::Kv { .. } | EditMode::Body { .. });
+    let border_style = if editing_in_request {
+        Style::default().fg(Color::Yellow)
+    } else if focused(app, Pane::Request) {
         Style::default().fg(Color::Cyan)
     } else {
         Style::default().fg(Color::DarkGray)
@@ -328,29 +385,134 @@ fn draw_request(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::bordered()
         .title(Line::from(title_spans))
         .border_style(border_style);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
 
-    let lines = match app.request_tab() {
-        RequestTab::Headers => render_request_headers(entry),
-        RequestTab::Params => render_request_params(entry),
-        RequestTab::Body => render_request_body(entry),
-        RequestTab::Resolved => render_request_resolved(app),
+    // Inline multi-line Body editor mode.
+    if let EditMode::Body { lines, row, col } = app.edit_mode() {
+        let [editor_area, hint_area] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+        let editor_height = editor_area.height as usize;
+        let scroll = row.saturating_sub(editor_height.saturating_sub(1)) as u16;
+        let rendered_lines: Vec<Line<'static>> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let mut spans = vec![Span::styled(
+                    format!("{:>3} │ ", i + 1),
+                    Style::default().fg(if i == *row {
+                        Color::Yellow
+                    } else {
+                        Color::DarkGray
+                    }),
+                )];
+                if i == *row {
+                    spans.extend(cursor_spans(text, *col));
+                } else {
+                    spans.push(Span::raw(text.clone()));
+                }
+                Line::from(spans)
+            })
+            .collect();
+        frame.render_widget(
+            Paragraph::new(rendered_lines).scroll((scroll, 0)),
+            editor_area,
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    " EDIT BODY ",
+                    Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
+                ),
+                Span::raw(" "),
+                Span::styled("Esc", Style::default().fg(Color::Cyan)),
+                Span::raw(" apply  "),
+                Span::styled("Ctrl+S", Style::default().fg(Color::Cyan)),
+                Span::raw(" apply & save  "),
+                Span::styled("Tab", Style::default().fg(Color::Cyan)),
+                Span::raw(" indent"),
+            ])),
+            hint_area,
+        );
+        return;
+    }
+
+    // Optional inline KV editor prompt at the bottom of the Headers/Params pane.
+    let (content_area, kv_prompt_area) = if matches!(app.edit_mode(), EditMode::Kv { .. }) {
+        let [top, bottom] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+        (top, Some(bottom))
+    } else {
+        (inner, None)
     };
 
-    let inner_height = area.height.saturating_sub(2) as usize;
-    let scroll = app
-        .request_scroll()
-        .min(lines.len().saturating_sub(inner_height) as u16);
+    let req_focused = focused(app, Pane::Request);
+    let (lines, auto_scroll_row) = match app.request_tab() {
+        RequestTab::Headers => {
+            let cursor = req_focused
+                .then_some(app.header_cursor())
+                .filter(|_| !entry.request.headers.is_empty());
+            (render_request_headers(entry, cursor), cursor)
+        }
+        RequestTab::Params => {
+            let has_params = !entry.all_query_params().is_empty();
+            let cursor = req_focused
+                .then_some(app.param_cursor())
+                .filter(|_| has_params);
+            (render_request_params(entry, cursor), cursor)
+        }
+        RequestTab::Body => (render_request_body(entry), None),
+        RequestTab::Resolved => (render_request_resolved(app), None),
+    };
+
+    let content_height = content_area.height as usize;
+    let scroll = match auto_scroll_row {
+        Some(row) => row.saturating_sub(content_height.saturating_sub(1)) as u16,
+        None => app
+            .request_scroll()
+            .min(lines.len().saturating_sub(content_height) as u16),
+    };
 
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .scroll((scroll, 0))
-            .block(block),
-        area,
+            .scroll((scroll, 0)),
+        content_area,
     );
+
+    if let (
+        Some(prompt_area),
+        EditMode::Kv {
+            target,
+            row,
+            value,
+            cursor,
+        },
+    ) = (kv_prompt_area, app.edit_mode())
+    {
+        let label = match (target, row) {
+            (KvTarget::Header, None) => " add header (Name: Value): ",
+            (KvTarget::Header, Some(_)) => " edit header (Name: Value): ",
+            (KvTarget::Param, None) => " add param (key=value): ",
+            (KvTarget::Param, Some(_)) => " edit param (key=value): ",
+        };
+        let mut spans = vec![
+            Span::styled(
+                label,
+                Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
+            ),
+            Span::raw(" "),
+        ];
+        spans.extend(cursor_spans(value, *cursor));
+        frame.render_widget(Paragraph::new(Line::from(spans)), prompt_area);
+    }
 }
 
-fn render_kv_rows(pairs: &[(String, String)], empty_msg: &str) -> Vec<Line<'static>> {
+fn render_kv_rows(
+    pairs: &[(String, String)],
+    empty_msg: &str,
+    selected_row: Option<usize>,
+) -> Vec<Line<'static>> {
     if pairs.is_empty() {
         return vec![Line::from(empty_msg.to_string()).style(Style::default().fg(Color::DarkGray))];
     }
@@ -363,8 +525,19 @@ fn render_kv_rows(pairs: &[(String, String)], empty_msg: &str) -> Vec<Line<'stat
 
     pairs
         .iter()
-        .map(|(k, v)| {
+        .enumerate()
+        .map(|(idx, (k, v))| {
+            let is_selected = selected_row == Some(idx);
+            let marker = if is_selected { "▸ " } else { "  " };
             let mut spans = vec![
+                Span::styled(
+                    marker,
+                    Style::default().fg(if is_selected {
+                        Color::Yellow
+                    } else {
+                        Color::DarkGray
+                    }),
+                ),
                 Span::styled(
                     format!("{:<width$}", k, width = key_width),
                     Style::default().fg(Color::Cyan),
@@ -372,12 +545,17 @@ fn render_kv_rows(pairs: &[(String, String)], empty_msg: &str) -> Vec<Line<'stat
                 Span::styled(" : ", Style::default().fg(Color::DarkGray)),
             ];
             spans.extend(highlight_template_spans(v));
-            Line::from(spans)
+            let line = Line::from(spans);
+            if is_selected {
+                line.style(Style::default().bg(Color::DarkGray))
+            } else {
+                line
+            }
         })
         .collect()
 }
 
-fn render_request_headers(entry: &Entry) -> Vec<Line<'static>> {
+fn render_request_headers(entry: &Entry, selected_row: Option<usize>) -> Vec<Line<'static>> {
     let mut pairs: Vec<(String, String)> = entry
         .request
         .headers
@@ -406,12 +584,16 @@ fn render_request_headers(entry: &Entry) -> Vec<Line<'static>> {
         } => pairs.push((format!("{key} (api-key query)"), value.clone())),
     }
 
-    render_kv_rows(&pairs, "(no headers)")
+    render_kv_rows(&pairs, "(no headers — press a to add)", selected_row)
 }
 
-fn render_request_params(entry: &Entry) -> Vec<Line<'static>> {
+fn render_request_params(entry: &Entry, selected_row: Option<usize>) -> Vec<Line<'static>> {
     let pairs = entry.all_query_params();
-    render_kv_rows(&pairs, "(no query parameters)")
+    render_kv_rows(
+        &pairs,
+        "(no query parameters — press a to add)",
+        selected_row,
+    )
 }
 
 fn render_request_body(entry: &Entry) -> Vec<Line<'static>> {
@@ -447,7 +629,10 @@ fn render_request_body(entry: &Entry) -> Vec<Line<'static>> {
     }
 
     let Some(body) = &entry.request.body else {
-        return vec![Line::from("(no request body)").style(Style::default().fg(Color::DarkGray))];
+        return vec![
+            Line::from("(no request body — press b to edit inline or Ctrl+E for $EDITOR)")
+                .style(Style::default().fg(Color::DarkGray)),
+        ];
     };
 
     let formatted = if body.lang == BodyLang::Json {
@@ -610,7 +795,11 @@ fn draw_response(frame: &mut Frame, app: &App, area: Rect) {
             }
         },
         ResponseTab::Headers => {
-            lines.extend(render_kv_rows(&record.headers, "(no response headers)"));
+            lines.extend(render_kv_rows(
+                &record.headers,
+                "(no response headers)",
+                None,
+            ));
         }
     }
 
@@ -786,28 +975,56 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
         ])
     } else if let Some(message) = app.message() {
         Line::from(message.to_string())
+    } else if app.is_editing() {
+        match app.edit_mode() {
+            EditMode::Url { .. } | EditMode::Kv { .. } => Line::from(vec![
+                Span::styled(
+                    " EDIT ",
+                    Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
+                ),
+                Span::raw(" "),
+                Span::styled("Enter", Style::default().fg(Color::Cyan)),
+                Span::raw(" apply  "),
+                Span::styled("Esc", Style::default().fg(Color::Cyan)),
+                Span::raw(" cancel  "),
+                Span::styled("←/→/Home/End", Style::default().fg(Color::Cyan)),
+                Span::raw(" move"),
+            ]),
+            EditMode::Body { .. } => Line::from(vec![
+                Span::styled(
+                    " EDIT BODY ",
+                    Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
+                ),
+                Span::raw(" "),
+                Span::styled("Esc", Style::default().fg(Color::Cyan)),
+                Span::raw(" apply  "),
+                Span::styled("Ctrl+S", Style::default().fg(Color::Cyan)),
+                Span::raw(" apply & save  "),
+                Span::styled("Arrows", Style::default().fg(Color::Cyan)),
+                Span::raw(" move"),
+            ]),
+            EditMode::None => Line::from(""),
+        }
     } else if app.show_help() {
         Line::from(vec![
-            Span::styled("q", Style::default().fg(Color::Cyan)),
-            Span::raw(" quit  "),
-            Span::styled("j/k", Style::default().fg(Color::Cyan)),
-            Span::raw(" move/scroll  "),
-            Span::styled("h/l", Style::default().fg(Color::Cyan)),
-            Span::raw(" fold/tab  "),
-            Span::styled("1-4", Style::default().fg(Color::Cyan)),
-            Span::raw(" req tab  "),
-            Span::styled("H", Style::default().fg(Color::Cyan)),
-            Span::raw(" resp hdrs  "),
+            Span::styled("m", Style::default().fg(Color::Cyan)),
+            Span::raw(" method  "),
+            Span::styled("u", Style::default().fg(Color::Cyan)),
+            Span::raw(" url  "),
+            Span::styled("a/i/d", Style::default().fg(Color::Cyan)),
+            Span::raw(" hdr/param  "),
+            Span::styled("b/t", Style::default().fg(Color::Cyan)),
+            Span::raw(" body/type  "),
+            Span::styled("^E", Style::default().fg(Color::Cyan)),
+            Span::raw(" $EDITOR  "),
+            Span::styled("^S", Style::default().fg(Color::Cyan)),
+            Span::raw(" save  "),
             Span::styled("r", Style::default().fg(Color::Cyan)),
             Span::raw(" send  "),
             Span::styled("e/E", Style::default().fg(Color::Cyan)),
             Span::raw(" env  "),
-            Span::styled("/", Style::default().fg(Color::Cyan)),
-            Span::raw(" filter  "),
             Span::styled("R", Style::default().fg(Color::Cyan)),
             Span::raw(" reload  "),
-            Span::styled("Tab", Style::default().fg(Color::Cyan)),
-            Span::raw(" pane  "),
             Span::styled("?", Style::default().fg(Color::Cyan)),
             Span::raw(" hide"),
         ])
@@ -821,9 +1038,11 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled(format!(" {pos} "), Style::default().fg(Color::DarkGray)),
             Span::styled("· ", Style::default().fg(Color::DarkGray)),
             Span::styled("1-4", Style::default().fg(Color::Cyan)),
-            Span::raw(" req tabs  "),
-            Span::styled("H", Style::default().fg(Color::Cyan)),
-            Span::raw(" resp hdrs  "),
+            Span::raw(" tabs  "),
+            Span::styled("m/u/a/i/b", Style::default().fg(Color::Cyan)),
+            Span::raw(" edit  "),
+            Span::styled("^S", Style::default().fg(Color::Cyan)),
+            Span::raw(" save  "),
             Span::styled("e/E", Style::default().fg(Color::Cyan)),
             Span::raw(" env  "),
             Span::styled("r", Style::default().fg(Color::Cyan)),
@@ -1033,5 +1252,38 @@ mod tests {
         app.start_request();
         let text = render(&app, 100, 24);
         assert!(text.contains("sending"), "{text}");
+    }
+
+    #[test]
+    fn editing_modes_and_dirty_markers_render_clearly() {
+        let (mut app, dir) = app();
+        // Cycle method -> marks dirty (`*` appears in list & URL bar)
+        app.handle_key(KeyCode::Char('m'), KeyModifiers::NONE);
+        let dirty_view = render(&app, 110, 28);
+        assert!(dirty_view.contains("list users *"), "{dirty_view}");
+        assert!(dirty_view.contains("POST"), "{dirty_view}");
+
+        // URL edit mode
+        app.handle_key(KeyCode::Char('u'), KeyModifiers::NONE);
+        let url_edit = render(&app, 110, 28);
+        assert!(url_edit.contains("[editing URL]"), "{url_edit}");
+        assert!(url_edit.contains("EDIT"), "{url_edit}");
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+        // Header add prompt
+        app.handle_key(KeyCode::Char('1'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('a'), KeyModifiers::NONE);
+        let kv_edit = render(&app, 110, 28);
+        assert!(kv_edit.contains("add header (Name: Value):"), "{kv_edit}");
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+        // Inline body editor
+        app.handle_key(KeyCode::Char('b'), KeyModifiers::NONE);
+        let body_edit = render(&app, 110, 28);
+        assert!(body_edit.contains("EDIT BODY"), "{body_edit}");
+        assert!(body_edit.contains("1 │"), "{body_edit}");
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

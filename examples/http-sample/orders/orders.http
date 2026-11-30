@@ -1,0 +1,16 @@
+@orders_endpoint = {{httpbin}}/post
+
+### Create order (templated file body)
+POST {{orders_endpoint}}
+Content-Type: application/json
+Authorization: Bearer {{auth_token}}
+X-Api-Version: {{api_version}}
+
+<@ ./create-order.json
+
+### Create order (raw file body)
+POST {{orders_endpoint}}
+Content-Type: application/json
+X-Mode: raw
+
+< ./create-order.json

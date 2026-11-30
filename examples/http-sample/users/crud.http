@@ -1,0 +1,34 @@
+### List users
+GET {{base_url}}/users
+  ?_limit={{default_page_size}}
+  &_sort=name
+Accept: application/json
+X-Api-Key: {{api_key}}
+
+### Get user by ID
+GET {{base_url}}/users/{{user_id}}
+Accept: application/json
+
+### Create user
+POST {{base_url}}/users
+Content-Type: application/json
+Authorization: Bearer {{auth_token}}
+
+{
+  "name": "{{buyer_name}}",
+  "username": "adalovelace",
+  "email": "ada@analytical.engine"
+}
+
+### Update user email
+PATCH {{base_url}}/users/{{user_id}}
+Content-Type: application/json
+Authorization: Bearer {{auth_token}}
+
+{
+  "email": "ada.new@analytical.engine"
+}
+
+### Delete user
+DELETE {{base_url}}/users/{{user_id}}
+Authorization: Bearer {{auth_token}}
