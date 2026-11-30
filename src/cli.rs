@@ -393,6 +393,8 @@ pub(crate) struct RmArgs {
 
 #[derive(Args)]
 pub(crate) struct UiArgs {
+    /// directory of JetBrains .http/.rest files to open (overrides auto-detection)
+    path: Option<PathBuf>,
     /// environment to resolve variables with (or set YAP_ENV)
     #[arg(short = 'e', long)]
     env: Option<String>,
@@ -864,7 +866,17 @@ impl Ctx {
     }
 
     fn cmd_ui(&self, args: UiArgs) -> Result<()> {
-        ui::run(&self.store, ui::UiOptions { env: args.env })
+        let workspace = match args.path {
+            Some(dir) => Some(Workspace::load(&dir)?),
+            None => self.workspace.clone(),
+        };
+        ui::run(
+            &self.store,
+            ui::UiOptions {
+                env: args.env,
+                workspace,
+            },
+        )
     }
 
     fn cmd_env(&self, command: EnvCommand) -> Result<()> {

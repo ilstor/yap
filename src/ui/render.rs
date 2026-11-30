@@ -1,38 +1,99 @@
-//! Drawing. Reads `App`, writes widgets — no state changes here.
+//! Postman-style TUI drawing. Reads `App`, writes widgets — no state changes here.
 
 use ratatui::prelude::*;
-use ratatui::widgets::{Block, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
-use super::app::{App, Pane, RequestView};
+use super::app::{App, Entry, Pane, RequestTab, ResponseTab, RowKind};
 use crate::fmt;
-use crate::model::{BodyKind, ResponseRecord};
+use crate::model::{Auth, AuthLocation, BodyKind, BodyLang, ResponseRecord};
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
-    let [body_area, status_area] =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
-    let [list_area, right_area] =
-        Layout::horizontal([Constraint::Percentage(34), Constraint::Min(24)]).areas(body_area);
-    let [request_area, response_area] =
-        Layout::vertical([Constraint::Percentage(45), Constraint::Min(4)]).areas(right_area);
+    let [top_area, body_area, status_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
 
+    let [list_area, right_area] =
+        Layout::horizontal([Constraint::Percentage(30), Constraint::Min(30)]).areas(body_area);
+
+    let [url_area, request_area, response_area] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Percentage(42),
+        Constraint::Min(5),
+    ])
+    .areas(right_area);
+
+    draw_top_bar(frame, app, top_area);
     draw_list(frame, app, list_area);
+    draw_url_bar(frame, app, url_area);
     draw_request(frame, app, request_area);
     draw_response(frame, app, response_area);
     draw_status(frame, app, status_area);
+
+    if app.env_picker_open() {
+        draw_env_picker(frame, app, area);
+    }
 }
 
 fn focused(app: &App, pane: Pane) -> bool {
     app.focus() == pane
 }
 
-fn panel(title: &str, focused: bool) -> Block<'static> {
+fn panel(title: String, is_focused: bool) -> Block<'static> {
     let block = Block::bordered().title(format!(" {title} "));
-    if focused {
+    if is_focused {
         block.border_style(Style::default().fg(Color::Cyan))
     } else {
         block.border_style(Style::default().fg(Color::DarkGray))
     }
+}
+
+fn method_color(method: &str) -> Color {
+    match method {
+        "GET" => Color::Green,
+        "POST" => Color::Yellow,
+        "PUT" => Color::Blue,
+        "PATCH" => Color::Magenta,
+        "DELETE" => Color::Red,
+        _ => Color::Cyan,
+    }
+}
+
+fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect) {
+    let mode_tag = if app.is_workspace() { ".http" } else { "store" };
+    let left_text = format!(" yap ({mode_tag}) · {}", app.source_label());
+
+    let (env_text, env_style) = match app.env_name() {
+        Some(name) => (
+            format!(" [ Env: {name} ({} vars) ] ", app.variable_count()),
+            Style::default().fg(Color::Black).bg(Color::Green).bold(),
+        ),
+        None => (
+            " [ Env: none ] ".to_string(),
+            Style::default().fg(Color::DarkGray),
+        ),
+    };
+
+    let [left_area, right_area] = Layout::horizontal([
+        Constraint::Min(10),
+        Constraint::Length(env_text.chars().count() as u16),
+    ])
+    .areas(area);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            left_text,
+            Style::default().fg(Color::White).bold(),
+        ))),
+        left_area,
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(env_text, env_style))),
+        right_area,
+    );
 }
 
 fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
@@ -41,148 +102,424 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     for row in &rows {
-        if row.header {
-            lines.push(
-                Line::from(format!(" ▸ {}", row.label))
-                    .style(Style::default().fg(Color::DarkGray).bold()),
-            );
-        } else {
-            let style = if row.selected {
-                Style::default().bg(Color::DarkGray).bold()
-            } else {
-                Style::default()
-            };
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("{:>6} ", row.method),
-                    Style::default().fg(Color::Yellow),
-                ),
-                Span::styled(row.label.clone(), style),
-            ]));
+        match row.kind {
+            RowKind::Collection { collapsed, count } => {
+                let arrow = if collapsed { "▸" } else { "▾" };
+                let suffix = if collapsed {
+                    format!(" ({count})")
+                } else {
+                    String::new()
+                };
+                let label = format!(" {arrow} {}/{suffix}", row.label);
+                let style = if row.selected {
+                    Style::default().bg(Color::DarkGray).fg(Color::White).bold()
+                } else {
+                    Style::default().fg(Color::Cyan).bold()
+                };
+                lines.push(Line::from(label).style(style));
+            }
+            RowKind::File => {
+                lines.push(
+                    Line::from(format!("   {}", row.label))
+                        .style(Style::default().fg(Color::DarkGray).italic()),
+                );
+            }
+            RowKind::Request => {
+                let name_style = if row.selected {
+                    Style::default().bg(Color::DarkGray).fg(Color::White).bold()
+                } else {
+                    Style::default()
+                };
+                let marker = if row.selected { "▸" } else { " " };
+                let mut spans = vec![
+                    Span::styled(
+                        format!("{marker}{:>6} ", row.method),
+                        Style::default().fg(method_color(&row.method)).bold(),
+                    ),
+                    Span::styled(row.label.clone(), name_style),
+                ];
+                if row.has_scripts {
+                    spans.push(Span::styled(" [js]", Style::default().fg(Color::DarkGray)));
+                }
+                lines.push(Line::from(spans));
+            }
         }
     }
 
-    // keep the selection on screen: the smallest offset that shows it
     let selected_row = rows.iter().position(|row| row.selected).unwrap_or(0);
     let offset = selected_row.saturating_sub(inner_height.saturating_sub(1)) as u16;
 
-    let paragraph = Paragraph::new(lines).scroll((offset, 0)).block(panel(
-        &format!(
-            " requests {}{}",
-            if app.filter().is_empty() {
-                String::new()
-            } else {
-                format!(" filter={}", app.filter())
-            },
-            if app.entry_count() == 0 {
-                " (none yet)"
-            } else {
-                ""
-            }
-        ),
-        focused(app, Pane::List),
-    ));
+    let title = format!(
+        "collections{}{}",
+        if app.filter().is_empty() {
+            String::new()
+        } else {
+            format!(" · /{}", app.filter())
+        },
+        if app.entry_count() == 0 {
+            " (none yet)"
+        } else {
+            ""
+        }
+    );
+
+    let paragraph = Paragraph::new(lines)
+        .scroll((offset, 0))
+        .block(panel(title, focused(app, Pane::List)));
     frame.render_widget(paragraph, area);
 }
 
-fn draw_request(frame: &mut Frame, app: &App, area: Rect) {
-    let title = match app.view() {
-        RequestView::Stored => " stored request ",
-        RequestView::Prepared => " what would be sent ",
-    };
-    let block = panel(title, false);
-
+fn draw_url_bar(frame: &mut Frame, app: &App, area: Rect) {
     let Some(entry) = app.selected_entry() else {
+        let block = panel("request".to_string(), false);
         frame.render_widget(
-            Paragraph::new("no request selected — press / to filter, or create one with `yap new`")
-                .wrap(Wrap { trim: false })
-                .block(block),
+            Paragraph::new(Line::from(Span::styled(
+                "no request selected — press / to filter, or create one with `yap new`",
+                Style::default().fg(Color::DarkGray),
+            )))
+            .block(block),
             area,
         );
         return;
     };
 
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    match app.view() {
-        RequestView::Stored => {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("{} ", entry.request.method),
-                    Style::default().fg(Color::Yellow).bold(),
-                ),
-                Span::raw(entry.request.url.clone()),
-            ]));
-            lines.push(Line::from(""));
-            push_request_body(&mut lines, &entry.request);
-        }
-        RequestView::Prepared => match app.prepared() {
-            Some(Err(error)) => lines.push(Line::from(format!("cannot resolve: {error}"))),
-            Some(Ok(prepared)) => {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("{} ", prepared.method),
-                        Style::default().fg(Color::Yellow).bold(),
-                    ),
-                    Span::raw(prepared.url.clone()),
-                ]));
-                lines.push(Line::from(""));
-                for header in &prepared.headers {
-                    lines.push(Line::from(format!(
-                        "{}: {}",
-                        header.name,
-                        fmt::truncate(&header.value, 100)
-                    )));
-                }
-                if let Some(body) = &prepared.body {
-                    lines.push(Line::from(""));
-                    lines.push(
-                        Line::from("--- body ---").style(Style::default().fg(Color::DarkGray)),
-                    );
-                    for line in body.lines().take(40) {
-                        lines.push(Line::from(line.to_string()));
-                    }
-                }
-            }
-            None => lines.push(Line::from("(nothing selected)")),
+    let breadcrumb = match &entry.file {
+        Some(file) => format!("{} / {} · {}", entry.collection, file, entry.request.name),
+        None => format!("{} · {}", entry.collection, entry.request.name),
+    };
+    let title = if entry.script_count > 0 {
+        format!("{breadcrumb} (scripts ignored)")
+    } else {
+        breadcrumb
+    };
+
+    let (method, url_display, resolved_err) = match app.request_tab() {
+        RequestTab::Resolved => match app.prepared() {
+            Some(Ok(prepared)) => (
+                prepared.method.as_str().to_string(),
+                prepared.url.clone(),
+                None,
+            ),
+            Some(Err(err)) => (
+                entry.request.method.clone(),
+                entry.request.url.clone(),
+                Some(err.as_str()),
+            ),
+            None => (
+                entry.request.method.clone(),
+                entry.request.url.clone(),
+                None,
+            ),
         },
+        _ => (
+            entry.request.method.clone(),
+            entry.request.url.clone(),
+            None,
+        ),
+    };
+
+    let mut spans = vec![
+        Span::styled(
+            format!(" {method} "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(method_color(&method))
+                .bold(),
+        ),
+        Span::raw(" "),
+    ];
+    spans.extend(highlight_template_spans(&url_display));
+    if resolved_err.is_some() {
+        spans.push(Span::styled(
+            "  [unresolved]",
+            Style::default().fg(Color::Red).bold(),
+        ));
     }
+
+    let block = panel(title, false);
+    frame.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
+}
+
+fn highlight_template_spans(text: &str) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        if start > 0 {
+            spans.push(Span::raw(rest[..start].to_string()));
+        }
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("}}") {
+            let token = format!("{{{{{}}}}}", &after[..end]);
+            spans.push(Span::styled(
+                token,
+                Style::default().fg(Color::Yellow).bold(),
+            ));
+            rest = &after[end + 2..];
+        } else {
+            spans.push(Span::raw(rest[start..].to_string()));
+            return spans;
+        }
+    }
+    if !rest.is_empty() {
+        spans.push(Span::raw(rest.to_string()));
+    }
+    spans
+}
+
+fn draw_request(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(entry) = app.selected_entry() else {
+        let block = panel("details".to_string(), focused(app, Pane::Request));
+        frame.render_widget(Paragraph::new("").block(block), area);
+        return;
+    };
+
+    let header_count =
+        entry.request.headers.len() + usize::from(!matches!(entry.request.auth, Auth::None));
+    let param_count = entry.all_query_params().len();
+    let body_label = if let Some(bf) = &entry.body_file {
+        if bf.resolve_variables {
+            "3 Body (<@file)".to_string()
+        } else {
+            "3 Body (<file)".to_string()
+        }
+    } else if let Some(body) = &entry.request.body {
+        let lang = match body.lang {
+            BodyLang::Json => "JSON",
+            BodyLang::Form => "Form",
+            BodyLang::Text => "Text",
+        };
+        format!("3 Body ({lang})")
+    } else {
+        "3 Body".to_string()
+    };
+
+    let tab_labels = [
+        (RequestTab::Headers, format!("1 Headers ({header_count})")),
+        (RequestTab::Params, format!("2 Params ({param_count})")),
+        (RequestTab::Body, body_label),
+        (RequestTab::Resolved, "4 Resolved".to_string()),
+    ];
+
+    let title_spans: Vec<Span<'static>> = tab_labels
+        .into_iter()
+        .enumerate()
+        .flat_map(|(idx, (tab, label))| {
+            let mut out = Vec::new();
+            if idx > 0 {
+                out.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+            }
+            if tab == app.request_tab() {
+                out.push(Span::styled(
+                    format!(" {label} "),
+                    Style::default().fg(Color::Black).bg(Color::Cyan).bold(),
+                ));
+            } else {
+                out.push(Span::styled(label, Style::default().fg(Color::Gray)));
+            }
+            out
+        })
+        .collect();
+
+    let border_style = if focused(app, Pane::Request) {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let block = Block::bordered()
+        .title(Line::from(title_spans))
+        .border_style(border_style);
+
+    let lines = match app.request_tab() {
+        RequestTab::Headers => render_request_headers(entry),
+        RequestTab::Params => render_request_params(entry),
+        RequestTab::Body => render_request_body(entry),
+        RequestTab::Resolved => render_request_resolved(app),
+    };
+
+    let inner_height = area.height.saturating_sub(2) as usize;
+    let scroll = app
+        .request_scroll()
+        .min(lines.len().saturating_sub(inner_height) as u16);
 
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
+            .scroll((scroll, 0))
             .block(block),
         area,
     );
 }
 
-fn push_request_body(lines: &mut Vec<Line<'static>>, request: &crate::model::RequestDef) {
-    if !request.headers.is_empty() {
-        lines.push(Line::from("--- headers ---").style(Style::default().fg(Color::DarkGray)));
-        for header in &request.headers {
-            lines.push(Line::from(format!("{}: {}", header.name, header.value)));
-        }
+fn render_kv_rows(pairs: &[(String, String)], empty_msg: &str) -> Vec<Line<'static>> {
+    if pairs.is_empty() {
+        return vec![Line::from(empty_msg.to_string()).style(Style::default().fg(Color::DarkGray))];
     }
-    if !request.query.is_empty() {
-        lines.push(Line::from("--- query ---").style(Style::default().fg(Color::DarkGray)));
-        for (key, value) in &request.query {
-            lines.push(Line::from(format!("{key}={value}")));
+    let key_width = pairs
+        .iter()
+        .map(|(k, _)| k.chars().count())
+        .max()
+        .unwrap_or(10)
+        .clamp(8, 28);
+
+    pairs
+        .iter()
+        .map(|(k, v)| {
+            let mut spans = vec![
+                Span::styled(
+                    format!("{:<width$}", k, width = key_width),
+                    Style::default().fg(Color::Cyan),
+                ),
+                Span::styled(" : ", Style::default().fg(Color::DarkGray)),
+            ];
+            spans.extend(highlight_template_spans(v));
+            Line::from(spans)
+        })
+        .collect()
+}
+
+fn render_request_headers(entry: &Entry) -> Vec<Line<'static>> {
+    let mut pairs: Vec<(String, String)> = entry
+        .request
+        .headers
+        .iter()
+        .map(|h| (h.name.clone(), h.value.clone()))
+        .collect();
+
+    match &entry.request.auth {
+        Auth::None => {}
+        Auth::Bearer { token } => {
+            pairs.push(("Authorization (auth)".into(), format!("Bearer {token}")))
         }
+        Auth::Basic { username, .. } => pairs.push((
+            "Authorization (auth)".into(),
+            format!("Basic {username}:••••"),
+        )),
+        Auth::ApiKey {
+            key,
+            value,
+            location: AuthLocation::Header,
+        } => pairs.push((format!("{key} (api-key)"), value.clone())),
+        Auth::ApiKey {
+            key,
+            value,
+            location: AuthLocation::Query,
+        } => pairs.push((format!("{key} (api-key query)"), value.clone())),
     }
-    if let Some(body) = &request.body {
-        lines.push(
-            Line::from(format!("--- body ({:?}) ---", body.lang))
+
+    render_kv_rows(&pairs, "(no headers)")
+}
+
+fn render_request_params(entry: &Entry) -> Vec<Line<'static>> {
+    let pairs = entry.all_query_params();
+    render_kv_rows(&pairs, "(no query parameters)")
+}
+
+fn render_request_body(entry: &Entry) -> Vec<Line<'static>> {
+    if let Some(bf) = &entry.body_file {
+        let prefix = if bf.resolve_variables { "<@" } else { "<" };
+        let mut lines = vec![Line::from(vec![
+            Span::styled(
+                format!("{prefix} {} ", bf.path.display()),
+                Style::default().fg(Color::Cyan).bold(),
+            ),
+            Span::styled(
+                if bf.resolve_variables {
+                    "(external file, variables resolved)"
+                } else {
+                    "(external file, raw)"
+                },
+                Style::default().fg(Color::DarkGray),
+            ),
+        ])];
+        lines.push(Line::from(""));
+        match entry.read_body_file_preview() {
+            Some(Ok(content)) => {
+                for line in content.lines().take(200) {
+                    lines.push(Line::from(line.to_string()));
+                }
+            }
+            Some(Err(err)) => {
+                lines.push(Line::from(err).style(Style::default().fg(Color::Red)));
+            }
+            None => {}
+        }
+        return lines;
+    }
+
+    let Some(body) = &entry.request.body else {
+        return vec![Line::from("(no request body)").style(Style::default().fg(Color::DarkGray))];
+    };
+
+    let formatted = if body.lang == BodyLang::Json {
+        serde_json::from_str::<serde_json::Value>(body.content.trim())
+            .ok()
+            .and_then(|v| serde_json::to_string_pretty(&v).ok())
+            .unwrap_or_else(|| body.content.clone())
+    } else {
+        body.content.clone()
+    };
+
+    formatted
+        .lines()
+        .map(|line| Line::from(highlight_template_spans(line)))
+        .collect()
+}
+
+fn render_request_resolved(app: &App) -> Vec<Line<'static>> {
+    match app.prepared() {
+        Some(Err(error)) => vec![
+            Line::from(format!("cannot resolve: {error}")).style(Style::default().fg(Color::Red)),
+            Line::from(""),
+            Line::from("press e to cycle environments or E to open the environment switcher")
                 .style(Style::default().fg(Color::DarkGray)),
-        );
-        for line in body.content.lines().take(40) {
-            lines.push(Line::from(line.to_string()));
+        ],
+        Some(Ok(prepared)) => {
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{} ", prepared.method),
+                    Style::default()
+                        .fg(method_color(prepared.method.as_str()))
+                        .bold(),
+                ),
+                Span::raw(prepared.url.clone()),
+            ]));
+            lines.push(Line::from(""));
+            if !prepared.headers.is_empty() {
+                for header in &prepared.headers {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("{}: ", header.name),
+                            Style::default().fg(Color::Cyan),
+                        ),
+                        Span::raw(fmt::truncate(&header.value, 120)),
+                    ]));
+                }
+            }
+            if let Some(body) = &prepared.body {
+                lines.push(Line::from(""));
+                lines.push(Line::from("--- body ---").style(Style::default().fg(Color::DarkGray)));
+                for line in body.lines().take(200) {
+                    lines.push(Line::from(line.to_string()));
+                }
+            }
+            lines
         }
+        None => vec![Line::from("(nothing selected)").style(Style::default().fg(Color::DarkGray))],
     }
 }
 
 fn draw_response(frame: &mut Frame, app: &App, area: Rect) {
-    let block = panel(" response ", focused(app, Pane::Response));
+    let border_style = if focused(app, Pane::Response) {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
 
     if app.pending() {
+        let block = Block::bordered()
+            .title(" response ")
+            .border_style(border_style);
         frame.render_widget(
             Paragraph::new(format!("{} sending…", app.spinner_char())).block(block),
             area,
@@ -191,49 +528,89 @@ fn draw_response(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let Some(record) = app.response() else {
+        let block = Block::bordered()
+            .title(" response ")
+            .border_style(border_style);
         let hint = match app.message() {
             Some(message) => message.to_string(),
-            None => "press r to send the selected request".to_string(),
+            None => "press r or Enter to send the selected request".to_string(),
         };
         frame.render_widget(
-            Paragraph::new(hint).wrap(Wrap { trim: false }).block(block),
+            Paragraph::new(hint)
+                .style(Style::default().fg(Color::DarkGray))
+                .wrap(Wrap { trim: false })
+                .block(block),
             area,
         );
         return;
     };
 
+    let mut title_spans = vec![
+        Span::raw(" response · "),
+        Span::styled(fmt::status_text(record), status_style(record.status)),
+        Span::styled(
+            format!(
+                " · {} ms · {}   ",
+                record.elapsed_ms,
+                fmt::human_size(record.size_bytes)
+            ),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ];
+
+    let body_tab_style = if app.response_tab() == ResponseTab::Body {
+        Style::default().fg(Color::Black).bg(Color::Cyan).bold()
+    } else {
+        Style::default().fg(Color::Gray)
+    };
+    let hdr_tab_style = if app.response_tab() == ResponseTab::Headers {
+        Style::default().fg(Color::Black).bg(Color::Cyan).bold()
+    } else {
+        Style::default().fg(Color::Gray)
+    };
+
+    title_spans.push(Span::styled(" Body ", body_tab_style));
+    title_spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+    title_spans.push(Span::styled(
+        format!(" Headers ({}) ", record.headers.len()),
+        hdr_tab_style,
+    ));
+    title_spans.push(Span::raw(" "));
+
+    let block = Block::bordered()
+        .title(Line::from(title_spans))
+        .border_style(border_style);
+
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for (kind, value) in fmt::summary(record) {
-        let style = match kind {
-            fmt::Part::Method => Style::default().bold(),
-            fmt::Part::Status => status_style(record.status),
-            fmt::Part::ContentType => Style::default().fg(Color::DarkGray),
-            _ => Style::default(),
-        };
-        lines.push(Line::from(Span::styled(value, style)));
-    }
     if record.final_url != record.url {
         lines.push(
-            Line::from(format!("→ {}", record.final_url))
+            Line::from(format!("→ redirected to {}", record.final_url))
                 .style(Style::default().fg(Color::DarkGray)),
         );
+        lines.push(Line::from(""));
     }
-    lines.push(Line::from(""));
 
-    match record.body_kind {
-        BodyKind::Empty => {
-            lines.push(Line::from("(empty body)").style(Style::default().fg(Color::DarkGray)))
-        }
-        BodyKind::Binary => lines.push(
-            Line::from(format!(
-                "(binary body: {} bytes, not shown)",
-                fmt::human_size(record.size_bytes)
-            ))
-            .style(Style::default().fg(Color::DarkGray)),
-        ),
-        BodyKind::Text => {
-            let body = pretty_or_raw(record);
-            lines.extend(body.lines().map(|line| Line::from(line.to_string())));
+    match app.response_tab() {
+        ResponseTab::Body => match record.body_kind {
+            BodyKind::Empty => {
+                lines.push(Line::from("(empty body)").style(Style::default().fg(Color::DarkGray)));
+            }
+            BodyKind::Binary => {
+                lines.push(
+                    Line::from(format!(
+                        "(binary body: {}, not shown — use `yap run … --out`)",
+                        fmt::human_size(record.size_bytes)
+                    ))
+                    .style(Style::default().fg(Color::DarkGray)),
+                );
+            }
+            BodyKind::Text => {
+                let body = pretty_or_raw(record);
+                lines.extend(body.lines().map(|line| Line::from(line.to_string())));
+            }
+        },
+        ResponseTab::Headers => {
+            lines.extend(render_kv_rows(&record.headers, "(no response headers)"));
         }
     }
 
@@ -247,6 +624,139 @@ fn draw_response(frame: &mut Frame, app: &App, area: Rect) {
             .scroll((scroll, 0))
             .block(block),
         area,
+    );
+}
+
+fn draw_env_picker(frame: &mut Frame, app: &App, area: Rect) {
+    let modal_width = (area.width * 72 / 100).clamp(44, area.width.saturating_sub(2));
+    let modal_height = (area.height * 65 / 100).clamp(10, area.height.saturating_sub(2));
+    let popup = Rect {
+        x: area.x + (area.width.saturating_sub(modal_width)) / 2,
+        y: area.y + (area.height.saturating_sub(modal_height)) / 2,
+        width: modal_width,
+        height: modal_height,
+    };
+
+    frame.render_widget(Clear, popup);
+
+    let outer = Block::bordered()
+        .title(" switch environment ")
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = outer.inner(popup);
+    frame.render_widget(outer, popup);
+
+    let [content_area, footer_area] =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(inner);
+    let [envs_area, vars_area] =
+        Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)])
+            .areas(content_area);
+
+    // Left: environment list (`(none)` + named environments).
+    let mut env_lines: Vec<Line<'static>> = Vec::new();
+    let active_cursor = app
+        .env_name()
+        .and_then(|active| app.env_names().iter().position(|n| n == active))
+        .map_or(0, |i| i + 1);
+
+    for idx in 0..=app.env_names().len() {
+        let label = if idx == 0 {
+            "(none)".to_string()
+        } else {
+            app.env_names()[idx - 1].clone()
+        };
+        let is_cursor = idx == app.env_picker_cursor();
+        let is_active = idx == active_cursor;
+        let prefix = if is_cursor { "▸ " } else { "  " };
+        let dot = if is_active { " ●" } else { "" };
+        let style = if is_cursor {
+            Style::default().bg(Color::DarkGray).fg(Color::White).bold()
+        } else if is_active {
+            Style::default().fg(Color::Green).bold()
+        } else {
+            Style::default()
+        };
+        env_lines.push(Line::from(format!("{prefix}{label}{dot}")).style(style));
+    }
+
+    frame.render_widget(
+        Paragraph::new(env_lines).block(
+            Block::bordered()
+                .title(" environments ")
+                .border_style(Style::default().fg(Color::DarkGray)),
+        ),
+        envs_area,
+    );
+
+    // Right: variable preview for the highlighted environment.
+    let preview = app.env_picker_preview();
+    let var_lines: Vec<Line<'static>> = if app.env_picker_cursor() == 0 {
+        vec![
+            Line::from("no environment variables selected")
+                .style(Style::default().fg(Color::DarkGray)),
+            Line::from("(file-level @var declarations still resolve)")
+                .style(Style::default().fg(Color::DarkGray)),
+        ]
+    } else if preview.is_empty() {
+        vec![Line::from("(no variables)").style(Style::default().fg(Color::DarkGray))]
+    } else {
+        let key_w = preview
+            .iter()
+            .map(|e| e.key.chars().count())
+            .max()
+            .unwrap_or(8)
+            .clamp(6, 22);
+        preview
+            .iter()
+            .map(|entry| {
+                let display_val = if entry.secret && !app.env_picker_reveal_secrets() {
+                    "••••••••".to_string()
+                } else {
+                    entry.value.clone()
+                };
+                let mut spans = vec![
+                    Span::styled(
+                        format!("{:<width$}", entry.key, width = key_w),
+                        Style::default().fg(Color::Cyan),
+                    ),
+                    Span::styled(" = ", Style::default().fg(Color::DarkGray)),
+                    Span::raw(display_val),
+                ];
+                if entry.secret {
+                    spans.push(Span::styled(
+                        " [private]",
+                        Style::default().fg(Color::Yellow),
+                    ));
+                }
+                Line::from(spans)
+            })
+            .collect()
+    };
+
+    frame.render_widget(
+        Paragraph::new(var_lines).wrap(Wrap { trim: false }).block(
+            Block::bordered()
+                .title(" variables ")
+                .border_style(Style::default().fg(Color::DarkGray)),
+        ),
+        vars_area,
+    );
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" ↑↓ ", Style::default().fg(Color::Cyan)),
+            Span::raw("choose  "),
+            Span::styled("Enter ", Style::default().fg(Color::Cyan)),
+            Span::raw("apply  "),
+            Span::styled("s ", Style::default().fg(Color::Cyan)),
+            Span::raw(if app.env_picker_reveal_secrets() {
+                "hide secrets  "
+            } else {
+                "show secrets  "
+            }),
+            Span::styled("Esc ", Style::default().fg(Color::Cyan)),
+            Span::raw("close"),
+        ])),
+        footer_area,
     );
 }
 
@@ -279,39 +789,47 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     } else if app.show_help() {
         Line::from(vec![
             Span::styled("q", Style::default().fg(Color::Cyan)),
-            Span::raw(" quit   "),
-            Span::styled("↑↓ j/k", Style::default().fg(Color::Cyan)),
-            Span::raw(" select   "),
-            Span::styled("/", Style::default().fg(Color::Cyan)),
-            Span::raw(" filter   "),
-            Span::styled("r", Style::default().fg(Color::Cyan)),
-            Span::raw(" send   "),
-            Span::styled("p", Style::default().fg(Color::Cyan)),
-            Span::raw(" stored/sent   "),
-            Span::styled("e", Style::default().fg(Color::Cyan)),
-            Span::raw(" environment   "),
-            Span::styled("tab", Style::default().fg(Color::Cyan)),
-            Span::raw(" other pane   "),
+            Span::raw(" quit  "),
             Span::styled("j/k", Style::default().fg(Color::Cyan)),
-            Span::raw(" scroll body   "),
-            Span::styled("c", Style::default().fg(Color::Cyan)),
-            Span::raw(" clear   "),
+            Span::raw(" move/scroll  "),
+            Span::styled("h/l", Style::default().fg(Color::Cyan)),
+            Span::raw(" fold/tab  "),
+            Span::styled("1-4", Style::default().fg(Color::Cyan)),
+            Span::raw(" req tab  "),
+            Span::styled("H", Style::default().fg(Color::Cyan)),
+            Span::raw(" resp hdrs  "),
+            Span::styled("r", Style::default().fg(Color::Cyan)),
+            Span::raw(" send  "),
+            Span::styled("e/E", Style::default().fg(Color::Cyan)),
+            Span::raw(" env  "),
+            Span::styled("/", Style::default().fg(Color::Cyan)),
+            Span::raw(" filter  "),
+            Span::styled("R", Style::default().fg(Color::Cyan)),
+            Span::raw(" reload  "),
+            Span::styled("Tab", Style::default().fg(Color::Cyan)),
+            Span::raw(" pane  "),
             Span::styled("?", Style::default().fg(Color::Cyan)),
-            Span::raw(" hide keys"),
+            Span::raw(" hide"),
         ])
     } else {
-        let env = match app.env_name() {
-            Some(name) => format!("env {name} ({} vars)", app.variable_count()),
-            None if app.variable_count() == 0 => "no environment".to_string(),
-            None => format!("{} vars", app.variable_count()),
+        let pos = if app.selected_count() == 0 {
+            "0/0".to_string()
+        } else {
+            format!("{}/{}", app.selected_position() + 1, app.selected_count())
         };
         Line::from(vec![
-            Span::styled(
-                format!("{}/{} ", app.selected_position() + 1, app.selected_count()),
-                Style::default().fg(Color::DarkGray),
-            ),
-            Span::styled(env, Style::default().fg(Color::DarkGray)),
-            Span::raw("   press ? for keys"),
+            Span::styled(format!(" {pos} "), Style::default().fg(Color::DarkGray)),
+            Span::styled("· ", Style::default().fg(Color::DarkGray)),
+            Span::styled("1-4", Style::default().fg(Color::Cyan)),
+            Span::raw(" req tabs  "),
+            Span::styled("H", Style::default().fg(Color::Cyan)),
+            Span::raw(" resp hdrs  "),
+            Span::styled("e/E", Style::default().fg(Color::Cyan)),
+            Span::raw(" env  "),
+            Span::styled("r", Style::default().fg(Color::Cyan)),
+            Span::raw(" send  "),
+            Span::styled("?", Style::default().fg(Color::Cyan)),
+            Span::raw(" keys"),
         ])
     };
     frame.render_widget(Paragraph::new(line), area);
@@ -320,8 +838,10 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Collection, Environment, RequestDef};
+    use crate::http_file::{PRIVATE_ENV_FILE, PUBLIC_ENV_FILE};
+    use crate::model::{Body, Collection, Environment, RequestDef};
     use crate::store::Store;
+    use crate::workspace::Workspace;
     use ratatui::Terminal;
     use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
@@ -340,6 +860,10 @@ mod tests {
             r.headers.push(crate::model::Header {
                 name: "Accept".into(),
                 value: "application/json".into(),
+            });
+            r.body = Some(Body {
+                lang: BodyLang::Json,
+                content: r#"{"name":"Ada"}"#.into(),
             });
             r
         });
@@ -371,7 +895,7 @@ mod tests {
         let store = Store::at(&dir);
         store.ensure_layout().unwrap();
         let app = App::load(&store, None).unwrap();
-        let text = render(&app, 90, 24);
+        let text = render(&app, 100, 24);
         assert!(text.contains("no request selected"), "{text}");
         assert!(text.contains("yap new"), "{text}");
         std::fs::remove_dir_all(&dir).ok();
@@ -380,12 +904,35 @@ mod tests {
     #[test]
     fn lists_collection_headers_and_requests() {
         let (app, _dir) = app();
-        let text = render(&app, 100, 24);
-        assert!(text.contains("demo"), "{text}");
+        let text = render(&app, 110, 26);
+        assert!(text.contains("demo/"), "{text}");
         assert!(text.contains("list users"), "{text}");
         assert!(text.contains("GET"), "{text}");
         assert!(text.contains("https://api.test/users"), "{text}");
         assert!(text.contains("press r"), "{text}");
+    }
+
+    #[test]
+    fn postman_tabs_separate_url_headers_and_body() {
+        let (mut app, _dir) = app();
+        // Select `create user`
+        app.handle_key(KeyCode::Char('j'), KeyModifiers::NONE);
+
+        // Default tab (1 Headers): URL bar + headers table
+        let headers_view = render(&app, 110, 28);
+        assert!(headers_view.contains("POST"), "{headers_view}");
+        assert!(
+            headers_view.contains("{{base_url}}/users"),
+            "{headers_view}"
+        );
+        assert!(headers_view.contains("Accept"), "{headers_view}");
+        assert!(headers_view.contains("application/json"), "{headers_view}");
+
+        // Tab 3 (Body): pretty-printed JSON body, separate from headers
+        app.handle_key(KeyCode::Char('3'), KeyModifiers::NONE);
+        let body_view = render(&app, 110, 28);
+        assert!(body_view.contains("\"name\": \"Ada\""), "{body_view}");
+        assert!(body_view.contains("{{base_url}}/users"), "{body_view}");
     }
 
     #[test]
@@ -395,8 +942,58 @@ mod tests {
             app.handle_key(KeyCode::Char(key), KeyModifiers::NONE);
         }
         let text = render(&app, 110, 30);
+        assert!(text.contains("Env: dev"), "{text}");
         assert!(text.contains("https://dev.test/users"), "{text}");
         assert!(text.contains("Accept: application/json"), "{text}");
+    }
+
+    #[test]
+    fn workspace_tui_renders_folder_collections_and_env_picker_modal() {
+        let root = std::env::temp_dir().join(format!("yap-ui-ws-render-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("users")).unwrap();
+        std::fs::create_dir_all(root.join("billing")).unwrap();
+        std::fs::write(
+            root.join(PUBLIC_ENV_FILE),
+            r#"{"dev": {"host": "https://dev.test"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(PRIVATE_ENV_FILE),
+            r#"{"dev": {"token": "super-secret"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("users/crud.http"),
+            "### List users\nGET {{host}}/users?page=1\nAuthorization: Bearer {{token}}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("billing/invoices.http"),
+            "### Invoices\nGET {{host}}/invoices\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(&root).unwrap();
+        let mut app = App::load_workspace(ws, Some("dev")).unwrap();
+
+        let main_screen = render(&app, 110, 28);
+        assert!(main_screen.contains("billing/"), "{main_screen}");
+        assert!(main_screen.contains("users/"), "{main_screen}");
+        assert!(main_screen.contains("Env: dev"), "{main_screen}");
+
+        // Open Environment Switcher modal: private secret is masked by default.
+        app.handle_key(KeyCode::Char('E'), KeyModifiers::NONE);
+        let modal = render(&app, 110, 28);
+        assert!(modal.contains("switch environment"), "{modal}");
+        assert!(modal.contains("••••••••"), "{modal}");
+        assert!(!modal.contains("super-secret"), "{modal}");
+
+        // Press `s` to reveal private secrets.
+        app.handle_key(KeyCode::Char('s'), KeyModifiers::NONE);
+        let revealed = render(&app, 110, 28);
+        assert!(revealed.contains("super-secret"), "{revealed}");
+
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -412,7 +1009,7 @@ mod tests {
             status_text: "OK".into(),
             elapsed_ms: 42,
             size_bytes: 9,
-            headers: vec![],
+            headers: vec![("x-trace".into(), "abc-123".into())],
             content_type: Some("application/json".into()),
             body_kind: crate::model::BodyKind::Text,
             body: "{\"ok\":1}".into(),
@@ -422,13 +1019,19 @@ mod tests {
         assert!(text.contains("200 OK"), "{text}");
         assert!(text.contains("42 ms"), "{text}");
         assert!(text.contains("\"ok\": 1"), "{text}"); // pretty-printed
+
+        // Toggle response headers tab
+        app.handle_key(KeyCode::Char('H'), KeyModifiers::NONE);
+        let hdrs = render(&app, 110, 30);
+        assert!(hdrs.contains("x-trace"), "{hdrs}");
+        assert!(hdrs.contains("abc-123"), "{hdrs}");
     }
 
     #[test]
     fn a_pending_request_shows_a_spinner() {
         let (mut app, _dir) = app();
         app.start_request();
-        let text = render(&app, 80, 20);
+        let text = render(&app, 100, 24);
         assert!(text.contains("sending"), "{text}");
     }
 }

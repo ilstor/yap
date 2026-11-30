@@ -21,11 +21,13 @@ use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use crate::engine;
 use crate::model::ResponseRecord;
 use crate::store::Store;
+use crate::workspace::Workspace;
 
 /// What the UI was asked to start with.
 #[derive(Debug, Default)]
 pub struct UiOptions {
     pub env: Option<String>,
+    pub workspace: Option<Workspace>,
 }
 
 /// Anything the background worker can come back with.
@@ -47,7 +49,10 @@ pub fn run(store: &Store, options: UiOptions) -> Result<()> {
         );
     }
 
-    let mut app = App::load(store, options.env.as_deref())?;
+    let mut app = match options.workspace {
+        Some(workspace) => App::load_workspace(workspace, options.env.as_deref())?,
+        None => App::load(store, options.env.as_deref())?,
+    };
 
     // installs raw mode, the alternate screen and a panic hook that puts the
     // terminal back the way it was found
