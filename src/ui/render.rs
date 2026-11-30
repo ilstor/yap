@@ -2142,9 +2142,27 @@ mod tests {
         assert!(!app.sidebar_collapsed());
         assert_eq!(app.focus(), Pane::List);
 
-        // `Ctrl+B` collapses, `\` expands, and `/` while collapsed auto-expands.
+        // `Ctrl+B` works regardless of focused pane (Request, Response, List) and even while editing.
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.focus(), Pane::Request);
         app.handle_key(KeyCode::Char('b'), KeyModifiers::CONTROL);
         assert!(app.sidebar_collapsed());
+        assert_eq!(app.focus(), Pane::Request);
+
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.focus(), Pane::Response);
+        app.handle_key(KeyCode::Char('B'), KeyModifiers::CONTROL);
+        assert!(!app.sidebar_collapsed());
+
+        // `Ctrl+B` while editing URL or Body toggles sidebar without cancelling the edit.
+        app.handle_key(KeyCode::Char('u'), KeyModifiers::NONE);
+        assert!(matches!(app.edit_mode(), EditMode::Url { .. }));
+        app.handle_key(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert!(app.sidebar_collapsed());
+        assert!(matches!(app.edit_mode(), EditMode::Url { .. }));
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+        // `\` toggles in normal mode, and `/` while collapsed auto-expands.
         app.handle_key(KeyCode::Char('\\'), KeyModifiers::NONE);
         assert!(!app.sidebar_collapsed());
 
@@ -2153,6 +2171,9 @@ mod tests {
         app.handle_key(KeyCode::Char('/'), KeyModifiers::NONE);
         assert!(!app.sidebar_collapsed());
         assert!(app.is_filtering());
+        // `Ctrl+B` even works while filtering.
+        app.handle_key(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert!(app.sidebar_collapsed());
 
         std::fs::remove_dir_all(&dir).ok();
     }

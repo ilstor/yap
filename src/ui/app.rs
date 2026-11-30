@@ -1091,7 +1091,7 @@ impl App {
             if self.focus == Pane::List {
                 self.focus = Pane::Request;
             }
-        } else {
+        } else if !self.is_editing() {
             self.focus = Pane::List;
         }
     }
@@ -1596,9 +1596,18 @@ impl App {
     // ---- keys --------------------------------------------------------------
 
     pub fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
-        if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
-            self.quit = true;
-            return;
+        if modifiers.contains(KeyModifiers::CONTROL) {
+            match code {
+                KeyCode::Char('c' | 'C') => {
+                    self.quit = true;
+                    return;
+                }
+                KeyCode::Char('b' | 'B') => {
+                    self.toggle_sidebar();
+                    return;
+                }
+                _ => {}
+            }
         }
         if !matches!(self.edit, EditMode::None) {
             self.handle_edit_key(code, modifiers);
@@ -1616,9 +1625,8 @@ impl App {
 
         if modifiers.contains(KeyModifiers::CONTROL) {
             match code {
-                KeyCode::Char('b') => self.toggle_sidebar(),
-                KeyCode::Char('s') => self.save_selected(),
-                KeyCode::Char('e') if self.selected_entry_index().is_some() => {
+                KeyCode::Char('s' | 'S') => self.save_selected(),
+                KeyCode::Char('e' | 'E') if self.selected_entry_index().is_some() => {
                     self.editor_requested = true;
                 }
                 _ => {}
@@ -1790,6 +1798,12 @@ impl App {
             _ => return,
         }
 
+        // Top-bar sidebar toggle works even while editing, without cancelling the edit.
+        if rect_contains(hit.sidebar_toggle, col, row) {
+            self.toggle_sidebar();
+            return;
+        }
+
         // Clicking inside an active editor repositions the cursor; clicking outside exits cleanly.
         if !matches!(self.edit, EditMode::None) {
             let inside_active_editor = match &mut self.edit {
@@ -1852,11 +1866,7 @@ impl App {
         }
         self.message = None;
 
-        // 1. Top bar: sidebar toggle button and environment badge.
-        if rect_contains(hit.sidebar_toggle, col, row) {
-            self.toggle_sidebar();
-            return;
-        }
+        // 1. Top bar environment badge opens the switcher modal.
         if rect_contains(hit.env_badge, col, row) {
             self.open_env_picker();
             return;
