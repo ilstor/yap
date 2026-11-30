@@ -16,6 +16,7 @@ use yap::model::{Auth, Body, BodyLang, Collection, Environment, Header, RequestD
 use yap::output::{self, Palette};
 use yap::store::{Store, StoreError, slugify};
 use yap::ui;
+use yap::workspace::Workspace;
 
 const DEFAULT_COLLECTION: &str = "default";
 
@@ -26,6 +27,7 @@ const AFTER_HELP: &str = "examples:
   yap run \"list users\" -e dev                 # send it
   yap run \"list users\" -e dev --dry-run       # show what would be sent
   yap run https://example.com -X POST -d '{\"hi\":true}'   # send without saving
+  yap -w ./http-requests list                 # browse a JetBrains .http folder
   yap history";
 
 #[derive(Parser)]
@@ -38,6 +40,13 @@ const AFTER_HELP: &str = "examples:
 pub(crate) struct Cli {
     #[arg(long = "no-color", global = true, help = "never colour the output")]
     pub no_color: bool,
+    #[arg(
+        short = 'w',
+        long,
+        global = true,
+        help = "directory of JetBrains .http/.rest files (auto-detected in cwd, or set YAP_WORKSPACE)"
+    )]
+    pub workspace: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -434,17 +443,43 @@ pub(crate) enum EnvCommand {
 
 pub struct Ctx {
     store: Store,
+    workspace: Option<Workspace>,
     palette: Palette,
 }
 
 impl Ctx {
-    pub fn new(no_color: bool) -> Result<Ctx> {
+    pub fn new(no_color: bool, workspace_arg: Option<PathBuf>) -> Result<Ctx> {
         let store = Store::resolve()?;
         store.ensure_layout()?;
+
+        let explicit = workspace_arg.or_else(|| {
+            std::env::var_os("YAP_WORKSPACE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+        let workspace = match explicit {
+            Some(dir) => Some(Workspace::load(&dir)?),
+            None => match std::env::current_dir() {
+                Ok(cwd) if Workspace::contains_http_files(&cwd) => Some(Workspace::load(&cwd)?),
+                _ => None,
+            },
+        };
+
         Ok(Ctx {
             store,
+            workspace,
             palette: Palette::new(if no_color { Some(false) } else { None }),
         })
+    }
+
+    fn reject_workspace_write(&self, action: &str) -> Result<()> {
+        if let Some(ws) = &self.workspace {
+            bail!(
+                "cannot {action} in `.http` workspace `{}` via CLI yet; edit the `.http` / `http-client.env.json` files directly",
+                ws.root.display()
+            );
+        }
+        Ok(())
     }
 
     // -- lookups --
@@ -577,6 +612,7 @@ impl Ctx {
     // -- commands --
 
     fn cmd_new(&self, args: NewArgs) -> Result<()> {
+        self.reject_workspace_write("create requests")?;
         let collection_name = args
             .scope
             .collection
@@ -616,6 +652,9 @@ impl Ctx {
     }
 
     fn cmd_list(&self, args: ListArgs) -> Result<()> {
+        if let Some(ws) = &self.workspace {
+            return self.cmd_list_workspace(ws, args);
+        }
         match args.scope.collection {
             None => {
                 let collections = self.store.list_collections()?;
@@ -660,7 +699,77 @@ impl Ctx {
         }
     }
 
+    fn cmd_list_workspace(&self, ws: &Workspace, args: ListArgs) -> Result<()> {
+        match args.scope.collection {
+            None => {
+                if ws.is_empty() {
+                    println!(
+                        "no `.http` or `.rest` files found under {}",
+                        ws.root.display()
+                    );
+                    return Ok(());
+                }
+                for col in &ws.collections {
+                    let reqs = col.request_count();
+                    let files = col.files.len();
+                    println!(
+                        "{}  {}",
+                        col.name,
+                        self.palette.dim(&format!(
+                            "{reqs} request{}, {files} file{}",
+                            if reqs == 1 { "" } else { "s" },
+                            if files == 1 { "" } else { "s" },
+                        ))
+                    );
+                }
+                Ok(())
+            }
+            Some(name) => {
+                let (_, col) = ws
+                    .find_collection(&name)
+                    .ok_or_else(|| ws.missing_collection_error(&name))?;
+                println!("{}", col.name);
+                if col.request_count() == 0 {
+                    println!("{}", self.palette.dim("(empty)"));
+                    return Ok(());
+                }
+                let show_file_headers = col.files.len() > 1;
+                for file in &col.files {
+                    if show_file_headers {
+                        println!("  {}", self.palette.dim(&file.name));
+                    }
+                    for http_req in &file.parsed.requests {
+                        let req = &http_req.request;
+                        let script_note = if http_req.has_scripts() {
+                            "   [scripts]"
+                        } else {
+                            ""
+                        };
+                        println!(
+                            "{:<7} {:<32} {}",
+                            req.method,
+                            truncate(&req.name, 32),
+                            self.palette.dim(&format!(
+                                "{}{}{}",
+                                req.url,
+                                auth_note(&req.auth),
+                                script_note
+                            ))
+                        );
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn cmd_show(&self, args: ShowArgs) -> Result<()> {
+        if let Some(ws) = &self.workspace {
+            let idx = ws.find_target(&args.target, args.scope.collection.as_deref())?;
+            let text = serde_json::to_string_pretty(&ws.http_request(idx).request)?;
+            println!("{text}");
+            return Ok(());
+        }
         let (collection, _slug, index) =
             self.find_target(&args.target, args.scope.collection.as_deref())?;
         let text = serde_json::to_string_pretty(&collection.requests[index])?;
@@ -669,6 +778,7 @@ impl Ctx {
     }
 
     fn cmd_edit(&self, args: EditArgs) -> Result<()> {
+        self.reject_workspace_write("edit requests")?;
         ensure!(
             !args.spec.is_empty(),
             "nothing to change. Pass a flag like `-u <url>` or `-H \"Name: value\"`."
@@ -683,6 +793,7 @@ impl Ctx {
     }
 
     fn cmd_rm(&self, args: RmArgs) -> Result<()> {
+        self.reject_workspace_write("delete requests")?;
         match (&args.target, &args.collection) {
             (None, Some(collection_name)) => {
                 let deleted = self.store.delete_collection(&slugify(collection_name))?;
@@ -757,6 +868,9 @@ impl Ctx {
     }
 
     fn cmd_env(&self, command: EnvCommand) -> Result<()> {
+        if let Some(ws) = &self.workspace {
+            return self.cmd_env_workspace(ws, command);
+        }
         match command {
             EnvCommand::New { name } => {
                 let slug = slugify(&name);
@@ -812,6 +926,55 @@ impl Ctx {
         Ok(())
     }
 
+    fn cmd_env_workspace(&self, ws: &Workspace, command: EnvCommand) -> Result<()> {
+        match command {
+            EnvCommand::List => {
+                let set = ws.all_envs()?;
+                if set.environments.is_empty() {
+                    println!(
+                        "no environments found in `http-client.env.json` under {}",
+                        ws.root.display()
+                    );
+                    return Ok(());
+                }
+                for env in &set.environments {
+                    let count = env.entries.len();
+                    let secrets = env.entries.iter().filter(|e| e.secret).count();
+                    let secret_note = if secrets > 0 {
+                        format!(", {secrets} private")
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "{}  {}",
+                        env.name,
+                        self.palette.dim(&format!(
+                            "{count} variable{}{secret_note}",
+                            if count == 1 { "" } else { "s" }
+                        ))
+                    );
+                }
+                Ok(())
+            }
+            EnvCommand::Show { name } => {
+                let set = ws.all_envs()?;
+                let Some(env) = set.get(&name) else {
+                    let known = set.names();
+                    if known.is_empty() {
+                        bail!("no environment `{name}` found under {}", ws.root.display());
+                    }
+                    bail!("no environment `{name}`. Existing: {}", known.join(", "));
+                };
+                println!("{}", serde_json::to_string_pretty(&env.to_environment())?);
+                Ok(())
+            }
+            EnvCommand::New { .. }
+            | EnvCommand::Set { .. }
+            | EnvCommand::Unset { .. }
+            | EnvCommand::Rm { .. } => self.reject_workspace_write("modify environments"),
+        }
+    }
+
     fn load_existing_env(&self, name: &str) -> Result<Environment> {
         let slug = slugify(name);
         match self.store.load_env(&slug) {
@@ -849,22 +1012,47 @@ impl Ctx {
 
     fn cmd_run(&self, args: RunArgs) -> Result<ExitCode> {
         let ad_hoc = looks_like_url(&args.target);
-        let (request, source) = if ad_hoc {
-            let mut request = RequestDef::new("ad-hoc", "GET", &args.target);
-            args.spec.apply(&mut request)?;
-            (request, "ad-hoc".to_string())
-        } else {
-            let (collection, _slug, index) =
-                self.find_target(&args.target, args.scope.collection.as_deref())?;
-            let mut request = collection.requests[index].clone();
-            // flags on `run` override the stored request without saving it
-            args.spec.apply(&mut request)?;
-            let source = format!("{}/{}", collection.name, request.name);
-            (request, source)
-        };
+        let (prepared, source, skipped_scripts) =
+            if let (false, Some(ws)) = (ad_hoc, &self.workspace) {
+                let idx = ws.find_target(&args.target, args.scope.collection.as_deref())?;
+                let http_req = ws.http_request(idx);
+                let script_count = http_req.pre_scripts.len() + http_req.post_scripts.len();
+                let prepared =
+                    ws.prepare_request(idx, args.env.as_deref(), |req| args.spec.apply(req))?;
+                (prepared, ws.display_ref(idx), script_count)
+            } else {
+                let (request, source) = if ad_hoc {
+                    let mut request = RequestDef::new("ad-hoc", "GET", &args.target);
+                    args.spec.apply(&mut request)?;
+                    (request, "ad-hoc".to_string())
+                } else {
+                    let (collection, _slug, index) =
+                        self.find_target(&args.target, args.scope.collection.as_deref())?;
+                    let mut request = collection.requests[index].clone();
+                    // flags on `run` override the stored request without saving it
+                    args.spec.apply(&mut request)?;
+                    let source = format!("{}/{}", collection.name, request.name);
+                    (request, source)
+                };
 
-        let env = self.load_env(args.env.as_deref())?;
-        let prepared = engine::prepare(&request, &env)?;
+                let env = if let Some(ws) = &self.workspace {
+                    self.load_workspace_ad_hoc_env(ws, args.env.as_deref())?
+                } else {
+                    self.load_env(args.env.as_deref())?
+                };
+                let prepared = engine::prepare(&request, &env)?;
+                (prepared, source, 0)
+            };
+
+        if skipped_scripts > 0 && !args.json && !args.quiet {
+            eprintln!(
+                "{}",
+                self.palette.dim(&format!(
+                    "note: skipped {skipped_scripts} script{} (yap does not execute scripts)",
+                    if skipped_scripts == 1 { "" } else { "s" }
+                ))
+            );
+        }
 
         if args.dry_run {
             output::print_prepared(&self.palette, &prepared);
@@ -914,6 +1102,25 @@ impl Ctx {
             return Ok(ExitCode::from(1));
         }
         Ok(ExitCode::SUCCESS)
+    }
+
+    fn load_workspace_ad_hoc_env(&self, ws: &Workspace, name: Option<&str>) -> Result<Environment> {
+        let from_env = std::env::var("YAP_ENV").ok().filter(|s| !s.is_empty());
+        let selected = name.filter(|s| !s.is_empty()).or(from_env.as_deref());
+        let Some(name) = selected else {
+            return Ok(Environment::default());
+        };
+        let set = ws.all_envs()?;
+        match set.get(name) {
+            Some(env) => Ok(env.to_environment()),
+            None => {
+                let known = set.names();
+                if known.is_empty() {
+                    bail!("no environment `{name}` found under {}", ws.root.display());
+                }
+                bail!("no environment `{name}`. Existing: {}", known.join(", "));
+            }
+        }
     }
 }
 
@@ -1057,7 +1264,7 @@ fn print_diff(palette: &Palette, before: &RequestDef, after: &RequestDef) {
 
 impl Cli {
     pub fn run(self) -> Result<ExitCode> {
-        let ctx = Ctx::new(self.no_color)?;
+        let ctx = Ctx::new(self.no_color, self.workspace)?;
         match self.command {
             Command::New(args) => ctx.cmd_new(args).map(|_| ExitCode::SUCCESS),
             Command::List(args) => ctx.cmd_list(args).map(|_| ExitCode::SUCCESS),
@@ -1097,6 +1304,7 @@ mod tests {
         (
             Ctx {
                 store,
+                workspace: None,
                 palette: Palette { enabled: false },
             },
             dir,

@@ -30,6 +30,7 @@ impl Scratch {
         cmd.current_dir(&self.dir)
             .env("YAP_HOME", &self.dir)
             .env_remove("YAP_ENV")
+            .env_remove("YAP_WORKSPACE")
             .env("NO_COLOR", "1");
         cmd.arg("--no-color");
         cmd
@@ -449,4 +450,143 @@ fn a_file_that_is_not_a_collection_says_so() {
         "{}",
         err(&empty)
     );
+}
+
+#[test]
+fn jetbrains_http_workspace_lists_resolves_and_runs_requests() {
+    let scratch = Scratch::new();
+    let base_url = canned_server(OK_JSON.to_vec());
+
+    // Create a multi-folder JetBrains .http workspace inside scratch.dir
+    let users_dir = scratch.dir.join("users");
+    let billing_dir = scratch.dir.join("api/billing");
+    std::fs::create_dir_all(&users_dir).unwrap();
+    std::fs::create_dir_all(&billing_dir).unwrap();
+
+    std::fs::write(
+        scratch.dir.join("http-client.env.json"),
+        format!(
+            r#"{{
+  "dev": {{
+    "host": "{base_url}",
+    "token": "placeholder"
+  }},
+  "prod": {{
+    "host": "https://prod.example.com"
+  }}
+}}"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        scratch.dir.join("http-client.private.env.json"),
+        r#"{"dev": {"token": "real-secret"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        users_dir.join("users.http"),
+        "\
+@version = v1
+
+### List users
+GET {{host}}/{{version}}/users
+  ?page=2
+Authorization: Bearer {{token}}
+Accept: application/json
+
+> {%
+  client.test(\"status 200\", function() {
+    client.assert(response.status === 200);
+  });
+%}
+",
+    )
+    .unwrap();
+    std::fs::write(
+        billing_dir.join("invoices.http"),
+        "### List invoices\nGET {{host}}/invoices\n",
+    )
+    .unwrap();
+
+    // Auto-detected because scratch.dir (cwd) contains .http files.
+    let collections = out(&scratch.ok(&["list"]));
+    assert!(
+        collections.contains("api/billing  1 request, 1 file"),
+        "{collections}"
+    );
+    assert!(
+        collections.contains("users  1 request, 1 file"),
+        "{collections}"
+    );
+
+    let users_list = out(&scratch.ok(&["list", "-c", "users"]));
+    assert!(users_list.contains("List users"), "{users_list}");
+    assert!(users_list.contains("[scripts]"), "{users_list}");
+
+    let envs = out(&scratch.ok(&["env", "list"]));
+    assert!(envs.contains("dev  2 variables, 1 private"), "{envs}");
+    assert!(envs.contains("prod  1 variable"), "{envs}");
+
+    let env_show = out(&scratch.ok(&["env", "show", "dev"]));
+    assert!(env_show.contains("real-secret"), "{env_show}");
+
+    let shown = out(&scratch.ok(&["show", "api/billing/List invoices"]));
+    assert!(shown.contains("\"url\": \"{{host}}/invoices\""), "{shown}");
+
+    // Dry-run resolves public + private env + @version + query continuation.
+    let dry_assert = scratch.ok(&["run", "users/List users", "-e", "dev", "--dry-run"]);
+    let dry = out(&dry_assert);
+    assert!(
+        dry.contains(&format!("GET {base_url}/v1/users?page=2")),
+        "{dry}"
+    );
+    assert!(dry.contains("Authorization: Bearer real-secret"), "{dry}");
+    assert!(
+        err(&dry_assert).contains("note: skipped 1 script"),
+        "{}",
+        err(&dry_assert)
+    );
+
+    // Live send against the loopback server succeeds and logs to YAP_HOME history.
+    let sent = out(&scratch.ok(&["run", "List users", "-e", "dev"]));
+    assert!(sent.contains("200 OK"), "{sent}");
+    assert!(sent.contains("\"ok\": true"), "{sent}");
+
+    let hist = out(&scratch.ok(&["history"]));
+    assert!(hist.contains("/v1/users?page=2"), "{hist}");
+
+    // Write commands are explicitly rejected in .http workspaces for now.
+    let write_err = scratch.fail(&["new", "tmp", "https://example.com"]);
+    assert!(
+        err(&write_err).contains("cannot create requests in `.http` workspace"),
+        "{}",
+        err(&write_err)
+    );
+}
+
+#[test]
+fn explicit_workspace_flag_works_from_outside_the_http_directory() {
+    let scratch = Scratch::new();
+    let ws_dir = std::env::temp_dir().join(format!("yap-ext-ws-{}", uuid::Uuid::new_v4()));
+    let folder = ws_dir.join("smoke");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("ping.http"),
+        "@host = https://smoke.test\n\n### Ping\nGET {{host}}/ping\n",
+    )
+    .unwrap();
+
+    let listed = out(&scratch.ok(&["-w", ws_dir.to_str().unwrap(), "list"]));
+    assert!(listed.contains("smoke  1 request, 1 file"), "{listed}");
+
+    let dry = out(&scratch.ok(&[
+        "-w",
+        ws_dir.to_str().unwrap(),
+        "run",
+        "smoke/Ping",
+        "--dry-run",
+    ]));
+    assert!(dry.contains("GET https://smoke.test/ping"), "{dry}");
+
+    std::fs::remove_dir_all(&ws_dir).ok();
 }

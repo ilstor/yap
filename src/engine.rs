@@ -53,6 +53,20 @@ pub struct PreparedRequest {
 }
 
 pub fn prepare(req: &RequestDef, env: &Environment) -> Result<PreparedRequest> {
+    prepare_inner(req, env, true)
+}
+
+/// Like [`prepare`], but leaves `req.body` verbatim without `{{var}}`
+/// substitution (used for JetBrains `< ./file` raw body references).
+pub fn prepare_raw_body(req: &RequestDef, env: &Environment) -> Result<PreparedRequest> {
+    prepare_inner(req, env, false)
+}
+
+fn prepare_inner(
+    req: &RequestDef,
+    env: &Environment,
+    render_body: bool,
+) -> Result<PreparedRequest> {
     // Every field is rendered before the result is looked at, so one run names
     // every variable that still needs a value instead of one per retry.
     let mut holes = template::Holes::default();
@@ -69,7 +83,13 @@ pub fn prepare(req: &RequestDef, env: &Environment) -> Result<PreparedRequest> {
         .map(|(name, value)| Header { name, value })
         .collect();
     let query_pairs = holes.pairs(&req.query, env);
-    let body_text = req.body.as_ref().map(|b| holes.render(&b.content, env));
+    let body_text = req.body.as_ref().map(|b| {
+        if render_body {
+            holes.render(&b.content, env)
+        } else {
+            b.content.clone()
+        }
+    });
     // Auth is resolved into plain headers/query so what --dry-run prints is
     // exactly what goes out.
     let auth = render_auth(&req.auth, &mut holes, env);
