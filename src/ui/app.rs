@@ -4,7 +4,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
-use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
 
 use crate::engine::{self, PreparedRequest};
 use crate::fmt;
@@ -216,6 +217,43 @@ pub struct Row {
     pub selected: bool,
     pub has_scripts: bool,
     pub dirty: bool,
+    /// Position in `nav_items` when this row is directly selectable.
+    pub nav_index: Option<usize>,
+}
+
+/// Clickable screen regions recorded during the most recent frame draw so
+/// [`App::handle_mouse`] can hit-test without knowing layout geometry.
+#[derive(Debug, Clone, Default)]
+pub struct HitMap {
+    pub env_badge: Rect,
+    pub list_area: Rect,
+    pub list_inner: Rect,
+    pub list_scroll_offset: usize,
+    pub url_area: Rect,
+    pub method_badge: Rect,
+    pub send_button: Rect,
+    pub request_area: Rect,
+    pub request_inner: Rect,
+    pub request_scroll_offset: usize,
+    pub request_tabs: Vec<(Rect, RequestTab)>,
+    pub response_area: Rect,
+    pub response_tabs: Vec<(Rect, ResponseTab)>,
+    pub env_modal: Option<EnvModalHitMap>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EnvModalHitMap {
+    pub popup: Rect,
+    pub envs_inner: Rect,
+}
+
+fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
+    rect.width > 0
+        && rect.height > 0
+        && col >= rect.x
+        && col < rect.x.saturating_add(rect.width)
+        && row >= rect.y
+        && row < rect.y.saturating_add(rect.height)
 }
 
 /// Selectable item in the left sidebar: either a request entry or a collapsed
@@ -266,6 +304,7 @@ pub struct App {
     dirty: HashSet<usize>,
     edit: EditMode,
     editor_requested: bool,
+    mouse_capture: bool,
 
     response: Option<ResponseRecord>,
     response_tab: ResponseTab,
@@ -405,6 +444,7 @@ impl App {
             dirty: HashSet::new(),
             edit: EditMode::None,
             editor_requested: false,
+            mouse_capture: true,
             response: None,
             response_tab: ResponseTab::Body,
             pending: false,
@@ -737,6 +777,7 @@ impl App {
                     selected,
                     has_scripts: false,
                     dirty: false,
+                    nav_index: is_collapsed.then_some(nav_pos),
                 });
                 last_collection = Some(col);
                 last_file = None;
@@ -761,6 +802,7 @@ impl App {
                     selected: false,
                     has_scripts: false,
                     dirty: false,
+                    nav_index: None,
                 });
                 last_file = Some(file_name);
             }
@@ -773,6 +815,7 @@ impl App {
                 selected: nav_pos == self.selected,
                 has_scripts: entry.script_count > 0,
                 dirty: self.dirty.contains(&idx),
+                nav_index: Some(nav_pos),
             });
             nav_pos += 1;
         }
@@ -803,12 +846,76 @@ impl App {
         !matches!(self.edit, EditMode::None)
     }
 
+    pub fn mouse_capture(&self) -> bool {
+        self.mouse_capture
+    }
+
     pub fn header_cursor(&self) -> usize {
         self.header_cursor
     }
 
     pub fn param_cursor(&self) -> usize {
         self.param_cursor
+    }
+
+    fn select_nav_index(&mut self, next: usize) {
+        if next < self.nav_items.len() && next != self.selected {
+            self.selected = next;
+            self.request_scroll = 0;
+            self.response_scroll = 0;
+            self.header_cursor = 0;
+            self.param_cursor = 0;
+            self.load_environment();
+            self.recompute_prepared();
+        }
+    }
+
+    fn toggle_collection_by_name(&mut self, col: &str) {
+        if !self.filter.trim().is_empty() {
+            return;
+        }
+        if self.collapsed.remove(col) {
+            self.rebuild_nav();
+            if let Some(pos) = self.nav_items.iter().position(
+                |item| matches!(item, NavItem::Request(idx) if self.entries[*idx].collection == col),
+            ) {
+                self.selected = pos;
+                self.header_cursor = 0;
+                self.param_cursor = 0;
+                self.load_environment();
+                self.recompute_prepared();
+            }
+        } else {
+            self.collapsed.insert(col.to_string());
+            self.rebuild_nav();
+            if let Some(pos) = self
+                .nav_items
+                .iter()
+                .position(|item| matches!(item, NavItem::CollapsedCollection(name) if name == col))
+            {
+                self.selected = pos;
+                self.recompute_prepared();
+            }
+        }
+    }
+
+    fn click_list_row(&mut self, visual_row: usize) {
+        let rows = self.rows();
+        let Some(row) = rows.get(visual_row) else {
+            return;
+        };
+        match row.kind {
+            RowKind::Collection { .. } => {
+                let col = row.label.clone();
+                self.toggle_collection_by_name(&col);
+            }
+            RowKind::Request => {
+                if let Some(nav_idx) = row.nav_index {
+                    self.select_nav_index(nav_idx);
+                }
+            }
+            RowKind::File => {}
+        }
     }
 
     fn move_selection(&mut self, delta: isize) {
@@ -1523,12 +1630,199 @@ impl App {
             KeyCode::Char('E') => self.open_env_picker(),
 
             KeyCode::Char('c') => self.clear_response(),
+            KeyCode::Char('M') => {
+                self.mouse_capture = !self.mouse_capture;
+                if self.mouse_capture {
+                    self.note("mouse capture: on");
+                } else {
+                    self.note("mouse capture: off (terminal text selection enabled)");
+                }
+            }
             KeyCode::Char('?') => self.show_help = !self.show_help,
             KeyCode::Char('/') => {
                 self.filtering = true;
                 self.message = None;
             }
             _ => {}
+        }
+    }
+
+    /// Handle terminal mouse clicks and scroll wheel events using the layout
+    /// regions captured by the most recent frame draw.
+    pub fn handle_mouse(&mut self, event: MouseEvent, hit: &HitMap) {
+        let col = event.column;
+        let row = event.row;
+
+        // Environment Switcher modal captures mouse input while open.
+        if self.env_picker_open {
+            let total = self.env_names.len() + 1;
+            match event.kind {
+                MouseEventKind::ScrollDown => {
+                    self.env_picker_cursor = (self.env_picker_cursor + 1) % total;
+                }
+                MouseEventKind::ScrollUp => {
+                    self.env_picker_cursor = (self.env_picker_cursor + total - 1) % total;
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(modal) = &hit.env_modal {
+                        if rect_contains(modal.envs_inner, col, row) {
+                            let idx = (row - modal.envs_inner.y) as usize;
+                            if idx < total {
+                                if idx == self.env_picker_cursor {
+                                    let target = if idx == 0 { None } else { Some(idx - 1) };
+                                    self.env_picker_open = false;
+                                    self.select_environment(target);
+                                } else {
+                                    self.env_picker_cursor = idx;
+                                }
+                            }
+                        } else if !rect_contains(modal.popup, col, row) {
+                            self.env_picker_open = false;
+                        }
+                    } else {
+                        self.env_picker_open = false;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Scroll wheel scrolls whichever pane is under the cursor without requiring focus.
+        match event.kind {
+            MouseEventKind::ScrollUp => {
+                self.handle_mouse_scroll(col, row, -1, hit);
+                return;
+            }
+            MouseEventKind::ScrollDown => {
+                self.handle_mouse_scroll(col, row, 1, hit);
+                return;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {}
+            _ => return,
+        }
+
+        // Clicking outside an active editor exits it cleanly before handling the click.
+        if !matches!(self.edit, EditMode::None) {
+            let inside_active_editor = match &self.edit {
+                EditMode::Url { .. } => rect_contains(hit.url_area, col, row),
+                EditMode::Kv { .. } | EditMode::Body { .. } => {
+                    rect_contains(hit.request_area, col, row)
+                }
+                EditMode::None => false,
+            };
+            if inside_active_editor {
+                return;
+            }
+            let mode = std::mem::replace(&mut self.edit, EditMode::None);
+            if let EditMode::Body { lines, .. } = mode {
+                self.commit_body_text(lines.join("\n"), "body updated (press Ctrl+S to save)");
+            }
+        }
+
+        if self.filtering {
+            self.filtering = false;
+        }
+        self.message = None;
+
+        // 1. Top bar environment badge opens the switcher modal.
+        if rect_contains(hit.env_badge, col, row) {
+            self.open_env_picker();
+            return;
+        }
+
+        // 2. Method / URL bar: Send button, Method cycle, or inline URL editor.
+        if rect_contains(hit.url_area, col, row) {
+            if rect_contains(hit.send_button, col, row) {
+                if self.selected_entry_index().is_some() {
+                    self.run_requested = true;
+                }
+            } else if rect_contains(hit.method_badge, col, row) {
+                self.cycle_method();
+            } else {
+                self.start_url_edit();
+            }
+            return;
+        }
+
+        // 3. Collections sidebar: focus List, toggle folder or select request row.
+        if rect_contains(hit.list_area, col, row) {
+            self.focus = Pane::List;
+            if rect_contains(hit.list_inner, col, row) {
+                let visual_row = hit.list_scroll_offset + (row - hit.list_inner.y) as usize;
+                self.click_list_row(visual_row);
+            }
+            return;
+        }
+
+        // 4. Request pane: focus Request, switch tabs, or select/edit a Header/Param row.
+        if rect_contains(hit.request_area, col, row) {
+            let was_focused = self.focus == Pane::Request;
+            self.focus = Pane::Request;
+            for &(tab_rect, tab) in &hit.request_tabs {
+                if rect_contains(tab_rect, col, row) {
+                    self.set_request_tab(tab);
+                    return;
+                }
+            }
+            if rect_contains(hit.request_inner, col, row) {
+                let clicked_row = hit.request_scroll_offset + (row - hit.request_inner.y) as usize;
+                match self.request_tab {
+                    RequestTab::Headers => {
+                        let len = self.selected_entry().map_or(0, |e| e.request.headers.len());
+                        if clicked_row < len {
+                            if was_focused && self.header_cursor == clicked_row {
+                                self.start_edit_for_current_tab();
+                            } else {
+                                self.header_cursor = clicked_row;
+                            }
+                        }
+                    }
+                    RequestTab::Params => {
+                        let len = self
+                            .selected_entry()
+                            .map_or(0, |e| e.all_query_params().len());
+                        if clicked_row < len {
+                            if was_focused && self.param_cursor == clicked_row {
+                                self.start_edit_for_current_tab();
+                            } else {
+                                self.param_cursor = clicked_row;
+                            }
+                        }
+                    }
+                    RequestTab::Body | RequestTab::Resolved => {}
+                }
+            }
+            return;
+        }
+
+        // 5. Response pane: focus Response or switch Body/Headers tab.
+        if rect_contains(hit.response_area, col, row) {
+            self.focus = Pane::Response;
+            for &(tab_rect, tab) in &hit.response_tabs {
+                if rect_contains(tab_rect, col, row) {
+                    self.response_tab = tab;
+                    self.response_scroll = 0;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn handle_mouse_scroll(&mut self, col: u16, row: u16, dir: isize, hit: &HitMap) {
+        if rect_contains(hit.list_area, col, row) {
+            self.move_selection(dir);
+        } else if rect_contains(hit.request_area, col, row) {
+            match self.request_tab {
+                RequestTab::Headers | RequestTab::Params => self.navigate_request_pane(dir),
+                RequestTab::Body | RequestTab::Resolved => {
+                    let delta = (dir * 3).clamp(i16::MIN as isize, i16::MAX as isize) as i16;
+                    self.request_scroll = self.request_scroll.saturating_add_signed(delta);
+                }
+            }
+        } else if rect_contains(hit.response_area, col, row) {
+            let delta = (dir * 3).clamp(i16::MIN as isize, i16::MAX as isize) as i16;
+            self.response_scroll = self.response_scroll.saturating_add_signed(delta);
         }
     }
 

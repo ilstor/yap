@@ -16,7 +16,10 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::Result;
-use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::ExecutableCommand;
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind,
+};
 
 use crate::engine;
 use crate::model::ResponseRecord;
@@ -55,7 +58,6 @@ pub fn run(store: &Store, options: UiOptions) -> Result<()> {
     };
 
     // installs raw mode, the alternate screen and a panic hook that puts the
-    // terminal back the way it was found
     // terminal back the way it was found. try_init rather than init so that a
     // pipe instead of a terminal is an error message, not a panic.
     let mut terminal = match ratatui::try_init() {
@@ -64,8 +66,12 @@ pub fn run(store: &Store, options: UiOptions) -> Result<()> {
             return Err(anyhow::Error::new(error).context("could not take over the terminal"));
         }
     };
+    if app.mouse_capture() {
+        let _ = std::io::stdout().execute(EnableMouseCapture);
+    }
     let result = event_loop(&mut terminal, &mut app);
-    // whatever happened above, the terminal goes back to how it was found
+    // whatever happened above, mouse capture and terminal go back to normal
+    let _ = std::io::stdout().execute(DisableMouseCapture);
     ratatui::restore();
     result?;
     Ok(())
@@ -74,9 +80,22 @@ pub fn run(store: &Store, options: UiOptions) -> Result<()> {
 fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Result<()> {
     let (tx, rx) = mpsc::channel::<WorkerMessage>();
     let mut worker: Option<thread::JoinHandle<()>> = None;
+    let mut hit_map = app::HitMap::default();
+    let mut mouse_enabled = app.mouse_capture();
 
     loop {
-        terminal.draw(|frame| render::draw(frame, app))?;
+        if app.mouse_capture() != mouse_enabled {
+            mouse_enabled = app.mouse_capture();
+            if mouse_enabled {
+                let _ = std::io::stdout().execute(EnableMouseCapture);
+            } else {
+                let _ = std::io::stdout().execute(DisableMouseCapture);
+            }
+        }
+
+        terminal.draw(|frame| {
+            hit_map = render::draw(frame, app);
+        })?;
         if app.quit {
             return Ok(());
         }
@@ -113,9 +132,15 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io
         }
 
         if let Some((content, ext)) = app.take_editor_request() {
+            if mouse_enabled {
+                let _ = std::io::stdout().execute(DisableMouseCapture);
+            }
             ratatui::restore();
             let edit_result = run_external_editor(&content, &ext);
             *terminal = ratatui::try_init()?;
+            if app.mouse_capture() {
+                let _ = std::io::stdout().execute(EnableMouseCapture);
+            }
             match edit_result {
                 Ok(updated) => app.apply_edited_body(updated),
                 Err(error) => app.note(&format!("editor failed: {error}")),
@@ -123,13 +148,15 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io
             continue;
         }
 
-        if event::poll(TICK)?
-            && let Event::Key(key) = event::read()?
-        {
-            // Windows delivers both Press and Release events; acting on both
-            // would move the selection twice per keystroke
-            if key.kind == KeyEventKind::Press {
-                app.handle_key(key.code, key.modifiers);
+        if event::poll(TICK)? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    app.handle_key(key.code, key.modifiers);
+                }
+                Event::Mouse(mouse) => {
+                    app.handle_mouse(mouse, &hit_map);
+                }
+                _ => {}
             }
         }
     }

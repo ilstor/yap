@@ -3,11 +3,14 @@
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
-use super::app::{App, EditMode, Entry, KvTarget, Pane, RequestTab, ResponseTab, RowKind};
+use super::app::{
+    App, EditMode, Entry, EnvModalHitMap, HitMap, KvTarget, Pane, RequestTab, ResponseTab, RowKind,
+};
 use crate::fmt;
 use crate::model::{Auth, AuthLocation, BodyKind, BodyLang, ResponseRecord};
 
-pub fn draw(frame: &mut Frame, app: &App) {
+pub fn draw(frame: &mut Frame, app: &App) -> HitMap {
+    let mut hit = HitMap::default();
     let area = frame.area();
     let [top_area, body_area, status_area] = Layout::vertical([
         Constraint::Length(1),
@@ -26,16 +29,18 @@ pub fn draw(frame: &mut Frame, app: &App) {
     ])
     .areas(right_area);
 
-    draw_top_bar(frame, app, top_area);
-    draw_list(frame, app, list_area);
-    draw_url_bar(frame, app, url_area);
-    draw_request(frame, app, request_area);
-    draw_response(frame, app, response_area);
+    draw_top_bar(frame, app, top_area, &mut hit);
+    draw_list(frame, app, list_area, &mut hit);
+    draw_url_bar(frame, app, url_area, &mut hit);
+    draw_request(frame, app, request_area, &mut hit);
+    draw_response(frame, app, response_area, &mut hit);
     draw_status(frame, app, status_area);
 
     if app.env_picker_open() {
-        draw_env_picker(frame, app, area);
+        draw_env_picker(frame, app, area, &mut hit);
     }
+
+    hit
 }
 
 fn focused(app: &App, pane: Pane) -> bool {
@@ -88,7 +93,7 @@ fn cursor_spans(text: &str, cursor: usize) -> Vec<Span<'static>> {
     spans
 }
 
-fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
     let mode_tag = if app.is_workspace() { ".http" } else { "store" };
     let left_text = format!(" yap ({mode_tag}) · {}", app.source_label());
 
@@ -109,6 +114,8 @@ fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect) {
     ])
     .areas(area);
 
+    hit.env_badge = right_area;
+
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
             left_text,
@@ -122,7 +129,7 @@ fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_list(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
     let rows = app.rows();
     let inner_height = area.height.saturating_sub(2) as usize;
 
@@ -195,13 +202,18 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
         }
     );
 
-    let paragraph = Paragraph::new(lines)
-        .scroll((offset, 0))
-        .block(panel(title, focused(app, Pane::List)));
+    let block = panel(title, focused(app, Pane::List));
+    hit.list_area = area;
+    hit.list_inner = block.inner(area);
+    hit.list_scroll_offset = offset as usize;
+
+    let paragraph = Paragraph::new(lines).scroll((offset, 0)).block(block);
     frame.render_widget(paragraph, area);
 }
 
-fn draw_url_bar(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_url_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
+    hit.url_area = area;
+
     let Some(entry) = app.selected_entry() else {
         let block = panel("request".to_string(), false);
         frame.render_widget(
@@ -272,9 +284,10 @@ fn draw_url_bar(frame: &mut Frame, app: &App, area: Rect) {
         ),
     };
 
+    let method_badge_text = format!(" {method} ");
     let mut spans = vec![
         Span::styled(
-            format!(" {method} "),
+            method_badge_text.clone(),
             Style::default()
                 .fg(Color::Black)
                 .bg(method_color(&method))
@@ -291,7 +304,39 @@ fn draw_url_bar(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let block = panel(title, false);
-    frame.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    hit.method_badge = Rect {
+        x: inner.x,
+        y: inner.y,
+        width: (method_badge_text.chars().count() as u16).min(inner.width),
+        height: inner.height.min(1),
+    };
+
+    let send_label = if app.pending() {
+        " Sending… "
+    } else {
+        " Send ▸ "
+    };
+    let send_width = send_label.chars().count() as u16;
+    if inner.width > send_width + 10 {
+        let [url_inner, send_inner] =
+            Layout::horizontal([Constraint::Min(1), Constraint::Length(send_width)]).areas(inner);
+        hit.send_button = send_inner;
+        let send_style = if app.pending() {
+            Style::default().fg(Color::Black).bg(Color::Yellow).bold()
+        } else {
+            Style::default().fg(Color::Black).bg(Color::Cyan).bold()
+        };
+        frame.render_widget(Paragraph::new(Line::from(spans)), url_inner);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(send_label, send_style))),
+            send_inner,
+        );
+    } else {
+        frame.render_widget(Paragraph::new(Line::from(spans)), inner);
+    }
 }
 
 fn highlight_template_spans(text: &str) -> Vec<Span<'static>> {
@@ -320,7 +365,9 @@ fn highlight_template_spans(text: &str) -> Vec<Span<'static>> {
     spans
 }
 
-fn draw_request(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_request(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
+    hit.request_area = area;
+
     let Some(entry) = app.selected_entry() else {
         let block = panel("details".to_string(), focused(app, Pane::Request));
         frame.render_widget(Paragraph::new("").block(block), area);
@@ -354,25 +401,38 @@ fn draw_request(frame: &mut Frame, app: &App, area: Rect) {
         (RequestTab::Resolved, "4 Resolved".to_string()),
     ];
 
-    let title_spans: Vec<Span<'static>> = tab_labels
-        .into_iter()
-        .enumerate()
-        .flat_map(|(idx, (tab, label))| {
-            let mut out = Vec::new();
-            if idx > 0 {
-                out.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
-            }
-            if tab == app.request_tab() {
-                out.push(Span::styled(
-                    format!(" {label} "),
-                    Style::default().fg(Color::Black).bg(Color::Cyan).bold(),
-                ));
-            } else {
-                out.push(Span::styled(label, Style::default().fg(Color::Gray)));
-            }
-            out
-        })
-        .collect();
+    let mut title_spans: Vec<Span<'static>> = Vec::new();
+    let mut tab_x = area.x.saturating_add(1);
+    let max_x = area.x.saturating_add(area.width.saturating_sub(1));
+    for (idx, (tab, label)) in tab_labels.into_iter().enumerate() {
+        if idx > 0 {
+            title_spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+            tab_x = tab_x.saturating_add(3);
+        }
+        let (text, style) = if tab == app.request_tab() {
+            (
+                format!(" {label} "),
+                Style::default().fg(Color::Black).bg(Color::Cyan).bold(),
+            )
+        } else {
+            (label, Style::default().fg(Color::Gray))
+        };
+        let width = text.chars().count() as u16;
+        if tab_x < max_x {
+            let clamped_w = width.min(max_x.saturating_sub(tab_x));
+            hit.request_tabs.push((
+                Rect {
+                    x: tab_x,
+                    y: area.y,
+                    width: clamped_w,
+                    height: 1,
+                },
+                tab,
+            ));
+        }
+        tab_x = tab_x.saturating_add(width);
+        title_spans.push(Span::styled(text, style));
+    }
 
     let editing_in_request = matches!(app.edit_mode(), EditMode::Kv { .. } | EditMode::Body { .. });
     let border_style = if editing_in_request {
@@ -472,6 +532,9 @@ fn draw_request(frame: &mut Frame, app: &App, area: Rect) {
             .request_scroll()
             .min(lines.len().saturating_sub(content_height) as u16),
     };
+
+    hit.request_inner = content_area;
+    hit.request_scroll_offset = scroll as usize;
 
     frame.render_widget(
         Paragraph::new(lines)
@@ -694,7 +757,9 @@ fn render_request_resolved(app: &App) -> Vec<Line<'static>> {
     }
 }
 
-fn draw_response(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_response(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
+    hit.response_area = area;
+
     let border_style = if focused(app, Pane::Response) {
         Style::default().fg(Color::Cyan)
     } else {
@@ -730,18 +795,52 @@ fn draw_response(frame: &mut Frame, app: &App, area: Rect) {
         return;
     };
 
-    let mut title_spans = vec![
-        Span::raw(" response · "),
-        Span::styled(fmt::status_text(record), status_style(record.status)),
-        Span::styled(
-            format!(
-                " · {} ms · {}   ",
-                record.elapsed_ms,
-                fmt::human_size(record.size_bytes)
-            ),
-            Style::default().fg(Color::DarkGray),
-        ),
-    ];
+    let prefix_text = " response · ";
+    let status_text = fmt::status_text(record);
+    let meta_text = format!(
+        " · {} ms · {}   ",
+        record.elapsed_ms,
+        fmt::human_size(record.size_bytes)
+    );
+    let body_tab_text = " Body ";
+    let sep_text = " │ ";
+    let hdr_tab_text = format!(" Headers ({}) ", record.headers.len());
+
+    let mut tab_x = area.x.saturating_add(1);
+    tab_x = tab_x
+        .saturating_add(prefix_text.chars().count() as u16)
+        .saturating_add(status_text.chars().count() as u16)
+        .saturating_add(meta_text.chars().count() as u16);
+
+    let max_x = area.x.saturating_add(area.width.saturating_sub(1));
+    let body_w = body_tab_text.chars().count() as u16;
+    if tab_x < max_x {
+        hit.response_tabs.push((
+            Rect {
+                x: tab_x,
+                y: area.y,
+                width: body_w.min(max_x.saturating_sub(tab_x)),
+                height: 1,
+            },
+            ResponseTab::Body,
+        ));
+    }
+    tab_x = tab_x
+        .saturating_add(body_w)
+        .saturating_add(sep_text.chars().count() as u16);
+
+    let hdr_w = hdr_tab_text.chars().count() as u16;
+    if tab_x < max_x {
+        hit.response_tabs.push((
+            Rect {
+                x: tab_x,
+                y: area.y,
+                width: hdr_w.min(max_x.saturating_sub(tab_x)),
+                height: 1,
+            },
+            ResponseTab::Headers,
+        ));
+    }
 
     let body_tab_style = if app.response_tab() == ResponseTab::Body {
         Style::default().fg(Color::Black).bg(Color::Cyan).bold()
@@ -754,13 +853,15 @@ fn draw_response(frame: &mut Frame, app: &App, area: Rect) {
         Style::default().fg(Color::Gray)
     };
 
-    title_spans.push(Span::styled(" Body ", body_tab_style));
-    title_spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
-    title_spans.push(Span::styled(
-        format!(" Headers ({}) ", record.headers.len()),
-        hdr_tab_style,
-    ));
-    title_spans.push(Span::raw(" "));
+    let title_spans = vec![
+        Span::raw(prefix_text),
+        Span::styled(status_text, status_style(record.status)),
+        Span::styled(meta_text, Style::default().fg(Color::DarkGray)),
+        Span::styled(body_tab_text, body_tab_style),
+        Span::styled(sep_text, Style::default().fg(Color::DarkGray)),
+        Span::styled(hdr_tab_text, hdr_tab_style),
+        Span::raw(" "),
+    ];
 
     let block = Block::bordered()
         .title(Line::from(title_spans))
@@ -816,7 +917,7 @@ fn draw_response(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn draw_env_picker(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_env_picker(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
     let modal_width = (area.width * 72 / 100).clamp(44, area.width.saturating_sub(2));
     let modal_height = (area.height * 65 / 100).clamp(10, area.height.saturating_sub(2));
     let popup = Rect {
@@ -867,14 +968,13 @@ fn draw_env_picker(frame: &mut Frame, app: &App, area: Rect) {
         env_lines.push(Line::from(format!("{prefix}{label}{dot}")).style(style));
     }
 
-    frame.render_widget(
-        Paragraph::new(env_lines).block(
-            Block::bordered()
-                .title(" environments ")
-                .border_style(Style::default().fg(Color::DarkGray)),
-        ),
-        envs_area,
-    );
+    let envs_block = Block::bordered()
+        .title(" environments ")
+        .border_style(Style::default().fg(Color::DarkGray));
+    let envs_inner = envs_block.inner(envs_area);
+    hit.env_modal = Some(EnvModalHitMap { popup, envs_inner });
+
+    frame.render_widget(Paragraph::new(env_lines).block(envs_block), envs_area);
 
     // Right: variable preview for the highlighted environment.
     let preview = app.env_picker_preview();
@@ -1025,6 +1125,8 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
             Span::raw(" env  "),
             Span::styled("R", Style::default().fg(Color::Cyan)),
             Span::raw(" reload  "),
+            Span::styled("M", Style::default().fg(Color::Cyan)),
+            Span::raw(" mouse  "),
             Span::styled("?", Style::default().fg(Color::Cyan)),
             Span::raw(" hide"),
         ])
@@ -1062,7 +1164,9 @@ mod tests {
     use crate::store::Store;
     use crate::workspace::Workspace;
     use ratatui::Terminal;
-    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+    use ratatui::crossterm::event::{
+        KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
 
     fn app() -> (App, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("yap-ui-render-{}", uuid::Uuid::new_v4()));
@@ -1093,19 +1197,29 @@ mod tests {
         (App::load(&store, None).unwrap(), dir)
     }
 
-    fn render(app: &App, width: u16, height: u16) -> String {
+    fn render_with_hit(app: &App, width: u16, height: u16) -> (String, HitMap) {
         let mut terminal =
             Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let mut hit = HitMap::default();
+        terminal
+            .draw(|frame| {
+                hit = draw(frame, app);
+            })
+            .unwrap();
         let buffer = terminal.backend().buffer();
         let width = buffer.area().width as usize;
         let cells: Vec<&str> = buffer.content().iter().map(|cell| cell.symbol()).collect();
         // rebuild rows so assertions match what a person would read
-        cells
+        let text = cells
             .chunks(width)
             .map(|row| row.concat().trim_end().to_string())
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n");
+        (text, hit)
+    }
+
+    fn render(app: &App, width: u16, height: u16) -> String {
+        render_with_hit(app, width, height).0
     }
 
     #[test]
@@ -1283,6 +1397,202 @@ mod tests {
         assert!(body_edit.contains("EDIT BODY"), "{body_edit}");
         assert!(body_edit.contains("1 │"), "{body_edit}");
         app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn mouse_click(col: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn mouse_scroll(col: u16, row: u16, down: bool) -> MouseEvent {
+        MouseEvent {
+            kind: if down {
+                MouseEventKind::ScrollDown
+            } else {
+                MouseEventKind::ScrollUp
+            },
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn mouse_interactions_focus_panes_select_items_switch_tabs_and_trigger_actions() {
+        let (mut app, dir) = app();
+        let (_, hit) = render_with_hit(&app, 110, 28);
+
+        // 1. Clicking panes changes pane focus directly.
+        assert_eq!(app.focus(), Pane::List);
+        app.handle_mouse(
+            mouse_click(hit.request_inner.x + 1, hit.request_inner.y + 1),
+            &hit,
+        );
+        assert_eq!(app.focus(), Pane::Request);
+
+        app.handle_mouse(
+            mouse_click(hit.response_area.x + 2, hit.response_area.y + 2),
+            &hit,
+        );
+        assert_eq!(app.focus(), Pane::Response);
+
+        // 2. Clicking the second request in the sidebar focuses List and selects `create user`.
+        // Row 0 = `demo/` folder header, Row 1 = `list users`, Row 2 = `create user`.
+        app.handle_mouse(
+            mouse_click(hit.list_inner.x + 2, hit.list_inner.y + 2),
+            &hit,
+        );
+        assert_eq!(app.focus(), Pane::List);
+        assert_eq!(app.selected_entry().unwrap().request.name, "create user");
+
+        // Clicking the folder header collapses it; clicking again expands it.
+        app.handle_mouse(mouse_click(hit.list_inner.x + 2, hit.list_inner.y), &hit);
+        assert!(app.selected_entry().is_none());
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        app.handle_mouse(mouse_click(hit.list_inner.x + 2, hit.list_inner.y), &hit);
+        assert_eq!(app.selected_entry().unwrap().request.name, "list users");
+
+        // Select `create user` again (which has 1 header: Accept: application/json).
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        app.handle_mouse(
+            mouse_click(hit.list_inner.x + 2, hit.list_inner.y + 2),
+            &hit,
+        );
+        assert_eq!(app.selected_entry().unwrap().request.name, "create user");
+
+        // 3. Clicking Request tabs switches tabs and focuses Request pane.
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        let body_tab = hit
+            .request_tabs
+            .iter()
+            .find(|(_, tab)| *tab == RequestTab::Body)
+            .unwrap()
+            .0;
+        app.handle_mouse(mouse_click(body_tab.x + 1, body_tab.y), &hit);
+        assert_eq!(app.focus(), Pane::Request);
+        assert_eq!(app.request_tab(), RequestTab::Body);
+
+        // Switch back to Headers tab via click, then click the first header row to edit it.
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        let headers_tab = hit
+            .request_tabs
+            .iter()
+            .find(|(_, tab)| *tab == RequestTab::Headers)
+            .unwrap()
+            .0;
+        app.handle_mouse(mouse_click(headers_tab.x + 1, headers_tab.y), &hit);
+        assert_eq!(app.request_tab(), RequestTab::Headers);
+
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        // Request pane is already focused and header_cursor is 0 -> click row 0 starts KV edit.
+        app.handle_mouse(
+            mouse_click(hit.request_inner.x + 2, hit.request_inner.y),
+            &hit,
+        );
+        assert!(matches!(app.edit_mode(), EditMode::Kv { .. }));
+
+        // Clicking outside cancels KV edit and switches focus to Response pane.
+        app.handle_mouse(
+            mouse_click(hit.response_area.x + 2, hit.response_area.y + 2),
+            &hit,
+        );
+        assert!(!app.is_editing());
+        assert_eq!(app.focus(), Pane::Response);
+
+        // 4. Clicking Method badge cycles POST -> PUT; clicking URL opens URL editor.
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        app.handle_mouse(
+            mouse_click(hit.method_badge.x + 1, hit.method_badge.y),
+            &hit,
+        );
+        assert_eq!(app.selected_entry().unwrap().request.method, "PUT");
+
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        app.handle_mouse(
+            mouse_click(
+                hit.method_badge.x + hit.method_badge.width + 3,
+                hit.method_badge.y,
+            ),
+            &hit,
+        );
+        assert!(matches!(app.edit_mode(), EditMode::Url { .. }));
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+        // 5. Clicking top-bar Env badge opens picker; clicking `dev` highlights, second click applies.
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        app.handle_mouse(mouse_click(hit.env_badge.x + 1, hit.env_badge.y), &hit);
+        assert!(app.env_picker_open());
+
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        let modal = hit.env_modal.as_ref().unwrap();
+        // Row 0 = (none), Row 1 = dev
+        app.handle_mouse(
+            mouse_click(modal.envs_inner.x + 1, modal.envs_inner.y + 1),
+            &hit,
+        );
+        assert!(app.env_picker_open());
+        assert_eq!(app.env_picker_cursor(), 1);
+        app.handle_mouse(
+            mouse_click(modal.envs_inner.x + 1, modal.envs_inner.y + 1),
+            &hit,
+        );
+        assert!(!app.env_picker_open());
+        assert_eq!(app.env_name(), Some("dev"));
+
+        // 6. Clicking `[ Send ▸ ]` button queues a run request.
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        assert!(hit.send_button.width > 0);
+        app.handle_mouse(mouse_click(hit.send_button.x + 1, hit.send_button.y), &hit);
+        assert!(app.take_run_request().is_some());
+
+        // 7. Clicking Response Headers tab switches response tab.
+        app.finish_request(ResponseRecord {
+            timestamp: "2024-01-01T00:00:00Z".into(),
+            request_ref: "demo/create user".into(),
+            method: "PUT".into(),
+            url: "https://dev.test/users".into(),
+            status: 200,
+            status_text: "OK".into(),
+            elapsed_ms: 10,
+            size_bytes: 2,
+            headers: vec![("x-test".into(), "1".into())],
+            content_type: Some("application/json".into()),
+            body_kind: BodyKind::Text,
+            body: "{}".into(),
+            final_url: "https://dev.test/users".into(),
+        });
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        let resp_hdr_tab = hit
+            .response_tabs
+            .iter()
+            .find(|(_, tab)| *tab == ResponseTab::Headers)
+            .unwrap()
+            .0;
+        app.handle_mouse(mouse_click(resp_hdr_tab.x + 1, resp_hdr_tab.y), &hit);
+        assert_eq!(app.response_tab(), ResponseTab::Headers);
+
+        // 8. Scroll wheel scrolls Response pane and navigates List under cursor.
+        app.handle_mouse(
+            mouse_scroll(hit.response_area.x + 2, hit.response_area.y + 2, true),
+            &hit,
+        );
+        assert_eq!(app.scroll(), 3);
+        app.handle_mouse(
+            mouse_scroll(hit.list_area.x + 2, hit.list_area.y + 2, false),
+            &hit,
+        );
+        assert_eq!(app.selected_entry().unwrap().request.name, "list users");
+
+        // 9. `M` toggles mouse capture flag.
+        assert!(app.mouse_capture());
+        app.handle_key(KeyCode::Char('M'), KeyModifiers::NONE);
+        assert!(!app.mouse_capture());
 
         std::fs::remove_dir_all(&dir).ok();
     }
