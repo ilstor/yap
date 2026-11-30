@@ -20,8 +20,13 @@ pub fn draw(frame: &mut Frame, app: &App) -> HitMap {
     ])
     .areas(area);
 
-    let [list_area, right_area] =
-        Layout::horizontal([Constraint::Percentage(30), Constraint::Min(30)]).areas(body_area);
+    let (list_area, right_area) = if app.sidebar_collapsed() {
+        (None, body_area)
+    } else {
+        let [list_area, right_area] =
+            Layout::horizontal([Constraint::Percentage(30), Constraint::Min(30)]).areas(body_area);
+        (Some(list_area), right_area)
+    };
 
     let [url_area, request_area, response_area] = Layout::vertical([
         Constraint::Length(3),
@@ -31,7 +36,9 @@ pub fn draw(frame: &mut Frame, app: &App) -> HitMap {
     .areas(right_area);
 
     draw_top_bar(frame, app, top_area, &mut hit);
-    draw_list(frame, app, list_area, &mut hit);
+    if let Some(list_area) = list_area {
+        draw_list(frame, app, list_area, &mut hit);
+    }
     draw_url_bar(frame, app, url_area, &mut hit);
     draw_request(frame, app, request_area, &mut hit);
     draw_response(frame, app, response_area, &mut hit);
@@ -107,8 +114,18 @@ fn cursor_spans(text: &str, cursor: usize, env: &Environment) -> Vec<Span<'stati
 }
 
 fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
+    let (toggle_text, toggle_style) = if app.sidebar_collapsed() {
+        (
+            " [▸ collections] ",
+            Style::default().fg(Color::Black).bg(Color::Cyan).bold(),
+        )
+    } else {
+        (" [◂] ", Style::default().fg(Color::Cyan).bold())
+    };
+    let toggle_w = toggle_text.chars().count() as u16;
+
     let mode_tag = if app.is_workspace() { ".http" } else { "store" };
-    let left_text = format!(" yap ({mode_tag}) · {}", app.source_label());
+    let title_text = format!(" yap ({mode_tag}) · {}", app.source_label());
 
     let (env_text, env_style) = match app.env_name() {
         Some(name) => (
@@ -121,20 +138,26 @@ fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
         ),
     };
 
-    let [left_area, right_area] = Layout::horizontal([
+    let [toggle_area, title_area, right_area] = Layout::horizontal([
+        Constraint::Length(toggle_w),
         Constraint::Min(10),
         Constraint::Length(env_text.chars().count() as u16),
     ])
     .areas(area);
 
+    hit.sidebar_toggle = toggle_area;
     hit.env_badge = right_area;
 
     frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(toggle_text, toggle_style))),
+        toggle_area,
+    );
+    frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            left_text,
+            title_text,
             Style::default().fg(Color::White).bold(),
         ))),
-        left_area,
+        title_area,
     );
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(env_text, env_style))),
@@ -1290,6 +1313,8 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
             Span::raw(" env  "),
             Span::styled("R", Style::default().fg(Color::Cyan)),
             Span::raw(" reload  "),
+            Span::styled("^B/\\", Style::default().fg(Color::Cyan)),
+            Span::raw(" sidebar  "),
             Span::styled("M", Style::default().fg(Color::Cyan)),
             Span::raw(" mouse  "),
             Span::styled("?", Style::default().fg(Color::Cyan)),
@@ -2069,5 +2094,66 @@ mod tests {
         app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn collections_pane_collapses_and_expands_via_keyboard_and_mouse() {
+        let (mut app, dir) = app();
+
+        // Initially expanded: collections list takes left column, top bar shows `[◂]`.
+        let (expanded_text, hit) = render_with_hit(&app, 110, 28);
+        assert!(!app.sidebar_collapsed());
+        assert!(expanded_text.contains("[◂]"), "{expanded_text}");
+        assert!(hit.list_area.width > 0);
+        assert!(hit.request_area.width < 110);
+        assert_eq!(app.focus(), Pane::List);
+
+        // Clicking top-bar toggle collapses sidebar, moves focus off List, and widens Request pane.
+        app.handle_mouse(
+            mouse_click(hit.sidebar_toggle.x + 1, hit.sidebar_toggle.y),
+            &hit,
+        );
+        assert!(app.sidebar_collapsed());
+        assert_eq!(app.focus(), Pane::Request);
+        let (collapsed_text, hit_collapsed) = render_with_hit(&app, 110, 28);
+        assert!(
+            collapsed_text.contains("[▸ collections]"),
+            "{collapsed_text}"
+        );
+        assert_eq!(hit_collapsed.list_area.width, 0);
+        assert_eq!(hit_collapsed.request_area.width, 110);
+
+        // Tab / BackTab skip hidden List pane and cycle cleanly between Request and Response.
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.focus(), Pane::Response);
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.focus(), Pane::Request);
+        app.handle_key(KeyCode::BackTab, KeyModifiers::NONE);
+        assert_eq!(app.focus(), Pane::Response);
+
+        // Clicking `[▸ collections]` expands sidebar again and focuses List.
+        app.handle_mouse(
+            mouse_click(
+                hit_collapsed.sidebar_toggle.x + 2,
+                hit_collapsed.sidebar_toggle.y,
+            ),
+            &hit_collapsed,
+        );
+        assert!(!app.sidebar_collapsed());
+        assert_eq!(app.focus(), Pane::List);
+
+        // `Ctrl+B` collapses, `\` expands, and `/` while collapsed auto-expands.
+        app.handle_key(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert!(app.sidebar_collapsed());
+        app.handle_key(KeyCode::Char('\\'), KeyModifiers::NONE);
+        assert!(!app.sidebar_collapsed());
+
+        app.handle_key(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert!(app.sidebar_collapsed());
+        app.handle_key(KeyCode::Char('/'), KeyModifiers::NONE);
+        assert!(!app.sidebar_collapsed());
+        assert!(app.is_filtering());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

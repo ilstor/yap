@@ -225,6 +225,7 @@ pub struct Row {
 /// [`App::handle_mouse`] can hit-test without knowing layout geometry.
 #[derive(Debug, Clone, Default)]
 pub struct HitMap {
+    pub sidebar_toggle: Rect,
     pub env_badge: Rect,
     pub list_area: Rect,
     pub list_inner: Rect,
@@ -298,6 +299,7 @@ pub struct App {
     env_picker_reveal_secrets: bool,
 
     collapsed: HashSet<String>,
+    sidebar_collapsed: bool,
     filter: String,
     filtering: bool,
     nav_items: Vec<NavItem>,
@@ -441,6 +443,7 @@ impl App {
             env_picker_cursor: env_index.map_or(0, |i| i + 1),
             env_picker_reveal_secrets: false,
             collapsed: HashSet::new(),
+            sidebar_collapsed: false,
             filter: String::new(),
             filtering: false,
             nav_items: Vec::new(),
@@ -1078,6 +1081,21 @@ impl App {
         self.prepared = prepared;
     }
 
+    pub fn sidebar_collapsed(&self) -> bool {
+        self.sidebar_collapsed
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        if self.sidebar_collapsed {
+            if self.focus == Pane::List {
+                self.focus = Pane::Request;
+            }
+        } else {
+            self.focus = Pane::List;
+        }
+    }
+
     pub fn focus(&self) -> Pane {
         self.focus
     }
@@ -1086,14 +1104,26 @@ impl App {
         self.focus = match self.focus {
             Pane::List => Pane::Request,
             Pane::Request => Pane::Response,
-            Pane::Response => Pane::List,
+            Pane::Response => {
+                if self.sidebar_collapsed {
+                    Pane::Request
+                } else {
+                    Pane::List
+                }
+            }
         };
     }
 
     fn prev_focus(&mut self) {
         self.focus = match self.focus {
             Pane::List => Pane::Response,
-            Pane::Request => Pane::List,
+            Pane::Request => {
+                if self.sidebar_collapsed {
+                    Pane::Response
+                } else {
+                    Pane::List
+                }
+            }
             Pane::Response => Pane::Request,
         };
     }
@@ -1586,6 +1616,7 @@ impl App {
 
         if modifiers.contains(KeyModifiers::CONTROL) {
             match code {
+                KeyCode::Char('b') => self.toggle_sidebar(),
                 KeyCode::Char('s') => self.save_selected(),
                 KeyCode::Char('e') if self.selected_entry_index().is_some() => {
                     self.editor_requested = true;
@@ -1599,6 +1630,7 @@ impl App {
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
             KeyCode::Tab => self.next_focus(),
             KeyCode::BackTab => self.prev_focus(),
+            KeyCode::Char('\\') => self.toggle_sidebar(),
 
             // Navigation / scrolling depend on focused pane.
             KeyCode::Char('j') | KeyCode::Down if self.focus == Pane::List => {
@@ -1683,6 +1715,7 @@ impl App {
             }
             KeyCode::Char('?') => self.show_help = !self.show_help,
             KeyCode::Char('/') => {
+                self.sidebar_collapsed = false;
                 self.filtering = true;
                 self.message = None;
             }
@@ -1819,7 +1852,11 @@ impl App {
         }
         self.message = None;
 
-        // 1. Top bar environment badge opens the switcher modal.
+        // 1. Top bar: sidebar toggle button and environment badge.
+        if rect_contains(hit.sidebar_toggle, col, row) {
+            self.toggle_sidebar();
+            return;
+        }
         if rect_contains(hit.env_badge, col, row) {
             self.open_env_picker();
             return;
