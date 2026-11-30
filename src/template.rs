@@ -53,6 +53,36 @@ pub fn render(input: &str, env: &Environment) -> Result<String> {
     }
 }
 
+/// Classification of the inner text of a `{{...}}` placeholder for UI highlighting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VarStatus {
+    /// Resolves against the environment or a built-in `$dynamic` variable.
+    Valid,
+    /// Valid variable name, but missing from the environment (or unknown `$dynamic`).
+    Unresolved,
+    /// Empty or malformed syntax inside `{{...}}`.
+    Invalid,
+}
+
+/// Classify the raw text inside a `{{...}}` placeholder against `env`.
+pub fn classify(raw: &str, env: &Environment) -> VarStatus {
+    let name = raw.trim();
+    if name.is_empty() || !is_valid_name(name) {
+        return VarStatus::Invalid;
+    }
+    if let Some(dyn_name) = name.strip_prefix('$') {
+        if is_known_dynamic(dyn_name) {
+            VarStatus::Valid
+        } else {
+            VarStatus::Unresolved
+        }
+    } else if env.get(name).is_some() {
+        VarStatus::Valid
+    } else {
+        VarStatus::Unresolved
+    }
+}
+
 fn is_valid_name(name: &str) -> bool {
     // a leading `$` marks a dynamic variable; the name after it must be sane
     let body = name.strip_prefix('$').unwrap_or(name);
@@ -64,6 +94,10 @@ fn is_valid_name(name: &str) -> bool {
         && body
             .chars()
             .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
+}
+
+fn is_known_dynamic(name: &str) -> bool {
+    matches!(name, "uuid" | "timestamp" | "isoTimestamp" | "randomInt")
 }
 
 fn resolve(name: &str, env: &Environment) -> Option<String> {
@@ -223,5 +257,24 @@ mod tests {
         holes.render("{{a}} {{b}} {{a}}", &e);
         assert!(holes.finish().is_err());
         assert_eq!(holes.finish().unwrap_err().names, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn classifies_valid_unresolved_and_invalid_variables() {
+        let e = env(&[("base_url", "https://example.com")]);
+        assert_eq!(classify("base_url", &e), VarStatus::Valid);
+        assert_eq!(classify(" base_url ", &e), VarStatus::Valid);
+        assert_eq!(classify("$uuid", &e), VarStatus::Valid);
+        assert_eq!(classify("$timestamp", &e), VarStatus::Valid);
+        assert_eq!(classify("$isoTimestamp", &e), VarStatus::Valid);
+        assert_eq!(classify("$randomInt", &e), VarStatus::Valid);
+
+        assert_eq!(classify("missing", &e), VarStatus::Unresolved);
+        assert_eq!(classify("$bogus", &e), VarStatus::Unresolved);
+
+        assert_eq!(classify("", &e), VarStatus::Invalid);
+        assert_eq!(classify("   ", &e), VarStatus::Invalid);
+        assert_eq!(classify("123", &e), VarStatus::Invalid);
+        assert_eq!(classify("bad name", &e), VarStatus::Invalid);
     }
 }

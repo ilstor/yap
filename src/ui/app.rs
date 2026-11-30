@@ -9,7 +9,7 @@ use ratatui::layout::Rect;
 
 use crate::engine::{self, PreparedRequest};
 use crate::fmt;
-use crate::http_file::{BodyFile, EnvEntry};
+use crate::http_file::{BodyFile, EnvEntry, HttpEnv};
 use crate::model::{Auth, Body, BodyLang, Environment, Header, RequestDef, ResponseRecord};
 use crate::store::Store;
 use crate::workspace::{TargetIndex, Workspace};
@@ -289,6 +289,8 @@ pub struct App {
     env_index: Option<usize>,
     env: Environment,
     env_entries: Vec<EnvEntry>,
+    /// Effective environment for the currently selected request (selected env + file-level `@var`s).
+    resolved_env: Environment,
 
     env_picker_open: bool,
     /// 0 = `(none)`, 1..=N = `env_names[i - 1]`.
@@ -434,6 +436,7 @@ impl App {
             env_index,
             env: Environment::default(),
             env_entries: Vec::new(),
+            resolved_env: Environment::default(),
             env_picker_open: false,
             env_picker_cursor: env_index.map_or(0, |i| i + 1),
             env_picker_reveal_secrets: false,
@@ -1030,6 +1033,30 @@ impl App {
         self.prepared.as_ref()
     }
 
+    /// Effective variable map for the currently selected request (selected
+    /// environment merged with any file-level `@var` declarations).
+    pub fn effective_env(&self) -> &Environment {
+        &self.resolved_env
+    }
+
+    fn resolve_env_for_entry(&self, entry: &Entry) -> Environment {
+        match (&self.source, entry.workspace_target) {
+            (Source::Workspace(ws), Some(idx)) => {
+                let file_vars = ws.file_variables(idx);
+                let base = match self.env_name() {
+                    Some(name) => ws
+                        .envs_for_file(&ws.file(idx).path)
+                        .ok()
+                        .and_then(|set| set.get(name).cloned())
+                        .unwrap_or_default(),
+                    None => HttpEnv::default(),
+                };
+                base.to_environment_with_file_vars(&file_vars)
+            }
+            _ => self.env.clone(),
+        }
+    }
+
     fn prepare_entry(&self, entry: &Entry) -> Result<PreparedRequest, String> {
         match (&self.source, entry.workspace_target) {
             (Source::Workspace(ws), Some(idx)) => ws
@@ -1040,7 +1067,15 @@ impl App {
     }
 
     fn recompute_prepared(&mut self) {
-        self.prepared = self.selected_entry().map(|entry| self.prepare_entry(entry));
+        let (resolved_env, prepared) = match self.selected_entry() {
+            Some(entry) => (
+                self.resolve_env_for_entry(entry),
+                Some(self.prepare_entry(entry)),
+            ),
+            None => (self.env.clone(), None),
+        };
+        self.resolved_env = resolved_env;
+        self.prepared = prepared;
     }
 
     pub fn focus(&self) -> Pane {

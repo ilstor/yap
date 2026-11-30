@@ -7,7 +7,8 @@ use super::app::{
     App, EditMode, Entry, EnvModalHitMap, HitMap, KvTarget, Pane, RequestTab, ResponseTab, RowKind,
 };
 use crate::fmt;
-use crate::model::{Auth, AuthLocation, BodyKind, BodyLang, ResponseRecord};
+use crate::model::{Auth, AuthLocation, BodyKind, BodyLang, Environment, ResponseRecord};
+use crate::template::{self, VarStatus};
 
 pub fn draw(frame: &mut Frame, app: &App) -> HitMap {
     let mut hit = HitMap::default();
@@ -67,30 +68,42 @@ fn method_color(method: &str) -> Color {
     }
 }
 
-fn cursor_spans(text: &str, cursor: usize) -> Vec<Span<'static>> {
-    let chars: Vec<char> = text.chars().collect();
-    let cursor = cursor.min(chars.len());
-    let before: String = chars[..cursor].iter().collect();
-    let (at, after) = if cursor < chars.len() {
-        (
-            chars[cursor].to_string(),
-            chars[cursor + 1..].iter().collect::<String>(),
-        )
-    } else {
-        (" ".to_string(), String::new())
-    };
-    let mut spans = Vec::new();
-    if !before.is_empty() {
-        spans.push(Span::raw(before));
+fn cursor_spans(text: &str, cursor: usize, env: &Environment) -> Vec<Span<'static>> {
+    let base = highlight_template_spans(text, env);
+    let cursor_style = Style::default().fg(Color::Black).bg(Color::Yellow).bold();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut placed = false;
+
+    for span in base {
+        let style = span.style;
+        let chars: Vec<char> = span.content.chars().collect();
+        let len = chars.len();
+        if !placed && cursor < pos + len {
+            let offset = cursor - pos;
+            if offset > 0 {
+                out.push(Span::styled(
+                    chars[..offset].iter().collect::<String>(),
+                    style,
+                ));
+            }
+            out.push(Span::styled(chars[offset].to_string(), cursor_style));
+            if offset + 1 < len {
+                out.push(Span::styled(
+                    chars[offset + 1..].iter().collect::<String>(),
+                    style,
+                ));
+            }
+            placed = true;
+        } else {
+            out.push(span);
+        }
+        pos += len;
     }
-    spans.push(Span::styled(
-        at,
-        Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
-    ));
-    if !after.is_empty() {
-        spans.push(Span::raw(after));
+    if !placed {
+        out.push(Span::styled(" ".to_string(), cursor_style));
     }
-    spans
+    out
 }
 
 fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
@@ -233,6 +246,8 @@ fn draw_url_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
     };
     let dirty_mark = if app.selected_is_dirty() { " *" } else { "" };
 
+    let env = app.effective_env();
+
     if let EditMode::Url { value, cursor } = app.edit_mode() {
         let title = format!("{breadcrumb}{dirty_mark} [editing URL]");
         let method_badge_text = format!(" {} ", entry.request.method);
@@ -246,7 +261,7 @@ fn draw_url_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
             ),
             Span::raw(" "),
         ];
-        spans.extend(cursor_spans(value, *cursor));
+        spans.extend(cursor_spans(value, *cursor, env));
         let block = Block::bordered()
             .title(format!(" {title} "))
             .border_style(Style::default().fg(Color::Yellow));
@@ -304,7 +319,7 @@ fn draw_url_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
         ),
         Span::raw(" "),
     ];
-    spans.extend(highlight_template_spans(&url_display));
+    spans.extend(highlight_template_spans(&url_display, env));
     if resolved_err.is_some() {
         spans.push(Span::styled(
             "  [unresolved]",
@@ -382,28 +397,40 @@ fn draw_url_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
     }
 }
 
-fn highlight_template_spans(text: &str) -> Vec<Span<'static>> {
+fn highlight_template_spans(text: &str, env: &Environment) -> Vec<Span<'static>> {
+    highlight_template_spans_with_base(text, env, Style::default())
+}
+
+fn highlight_template_spans_with_base(
+    text: &str,
+    env: &Environment,
+    base_style: Style,
+) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut rest = text;
     while let Some(start) = rest.find("{{") {
         if start > 0 {
-            spans.push(Span::raw(rest[..start].to_string()));
+            spans.push(Span::styled(rest[..start].to_string(), base_style));
         }
         let after = &rest[start + 2..];
         if let Some(end) = after.find("}}") {
-            let token = format!("{{{{{}}}}}", &after[..end]);
-            spans.push(Span::styled(
-                token,
-                Style::default().fg(Color::Yellow).bold(),
-            ));
+            let raw = &after[..end];
+            let token = format!("{{{{{raw}}}}}");
+            let style = match template::classify(raw, env) {
+                VarStatus::Valid => Style::default().fg(Color::Yellow).bold(),
+                VarStatus::Unresolved | VarStatus::Invalid => {
+                    Style::default().fg(Color::White).bg(Color::Red).bold()
+                }
+            };
+            spans.push(Span::styled(token, style));
             rest = &after[end + 2..];
         } else {
-            spans.push(Span::raw(rest[start..].to_string()));
+            spans.push(Span::styled(rest[start..].to_string(), base_style));
             return spans;
         }
     }
     if !rest.is_empty() {
-        spans.push(Span::raw(rest.to_string()));
+        spans.push(Span::styled(rest.to_string(), base_style));
     }
     spans
 }
@@ -491,6 +518,8 @@ fn draw_request(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    let env = app.effective_env();
+
     // Inline multi-line Body editor mode.
     if let EditMode::Body { lines, row, col } = app.edit_mode() {
         let [editor_area, hint_area] =
@@ -512,9 +541,9 @@ fn draw_request(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
                     }),
                 )];
                 if i == *row {
-                    spans.extend(cursor_spans(text, *col));
+                    spans.extend(cursor_spans(text, *col, env));
                 } else {
-                    spans.push(Span::raw(text.clone()));
+                    spans.extend(highlight_template_spans(text, env));
                 }
                 Line::from(spans)
             })
@@ -557,16 +586,16 @@ fn draw_request(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
             let cursor = req_focused
                 .then_some(app.header_cursor())
                 .filter(|_| !entry.request.headers.is_empty());
-            (render_request_headers(entry, cursor), cursor)
+            (render_request_headers(entry, cursor, env), cursor)
         }
         RequestTab::Params => {
             let has_params = !entry.all_query_params().is_empty();
             let cursor = req_focused
                 .then_some(app.param_cursor())
                 .filter(|_| has_params);
-            (render_request_params(entry, cursor), cursor)
+            (render_request_params(entry, cursor, env), cursor)
         }
-        RequestTab::Body => (render_request_body(entry), None),
+        RequestTab::Body => (render_request_body(entry, env), None),
         RequestTab::Resolved => (render_request_resolved(app), None),
     };
 
@@ -618,7 +647,7 @@ fn draw_request(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
             ),
             Span::raw(" "),
         ];
-        spans.extend(cursor_spans(value, *cursor));
+        spans.extend(cursor_spans(value, *cursor, env));
         frame.render_widget(Paragraph::new(Line::from(spans)), prompt_area);
     }
 }
@@ -627,6 +656,7 @@ fn render_kv_rows(
     pairs: &[(String, String)],
     empty_msg: &str,
     selected_row: Option<usize>,
+    env: Option<&Environment>,
 ) -> Vec<Line<'static>> {
     if pairs.is_empty() {
         return vec![Line::from(empty_msg.to_string()).style(Style::default().fg(Color::DarkGray))];
@@ -644,22 +674,31 @@ fn render_kv_rows(
         .map(|(idx, (k, v))| {
             let is_selected = selected_row == Some(idx);
             let marker = if is_selected { "▸ " } else { "  " };
-            let mut spans = vec![
-                Span::styled(
-                    marker,
-                    Style::default().fg(if is_selected {
-                        Color::Yellow
-                    } else {
-                        Color::DarkGray
-                    }),
-                ),
-                Span::styled(
-                    format!("{:<width$}", k, width = key_width),
-                    Style::default().fg(Color::Cyan),
-                ),
-                Span::styled(" : ", Style::default().fg(Color::DarkGray)),
-            ];
-            spans.extend(highlight_template_spans(v));
+            let mut spans = vec![Span::styled(
+                marker,
+                Style::default().fg(if is_selected {
+                    Color::Yellow
+                } else {
+                    Color::DarkGray
+                }),
+            )];
+            let padded_key = format!("{:<width$}", k, width = key_width);
+            let key_style = Style::default().fg(Color::Cyan);
+            if let Some(env) = env {
+                spans.extend(highlight_template_spans_with_base(
+                    &padded_key,
+                    env,
+                    key_style,
+                ));
+            } else {
+                spans.push(Span::styled(padded_key, key_style));
+            }
+            spans.push(Span::styled(" : ", Style::default().fg(Color::DarkGray)));
+            if let Some(env) = env {
+                spans.extend(highlight_template_spans(v, env));
+            } else {
+                spans.push(Span::raw(v.clone()));
+            }
             let line = Line::from(spans);
             if is_selected {
                 line.style(Style::default().bg(Color::DarkGray))
@@ -670,7 +709,11 @@ fn render_kv_rows(
         .collect()
 }
 
-fn render_request_headers(entry: &Entry, selected_row: Option<usize>) -> Vec<Line<'static>> {
+fn render_request_headers(
+    entry: &Entry,
+    selected_row: Option<usize>,
+    env: &Environment,
+) -> Vec<Line<'static>> {
     let mut pairs: Vec<(String, String)> = entry
         .request
         .headers
@@ -703,19 +746,25 @@ fn render_request_headers(entry: &Entry, selected_row: Option<usize>) -> Vec<Lin
         &pairs,
         "(no headers — click or press a to add)",
         selected_row,
+        Some(env),
     )
 }
 
-fn render_request_params(entry: &Entry, selected_row: Option<usize>) -> Vec<Line<'static>> {
+fn render_request_params(
+    entry: &Entry,
+    selected_row: Option<usize>,
+    env: &Environment,
+) -> Vec<Line<'static>> {
     let pairs = entry.all_query_params();
     render_kv_rows(
         &pairs,
         "(no query parameters — click or press a to add)",
         selected_row,
+        Some(env),
     )
 }
 
-fn render_request_body(entry: &Entry) -> Vec<Line<'static>> {
+fn render_request_body(entry: &Entry, env: &Environment) -> Vec<Line<'static>> {
     if let Some(bf) = &entry.body_file {
         let prefix = if bf.resolve_variables { "<@" } else { "<" };
         let mut lines = vec![Line::from(vec![
@@ -736,7 +785,11 @@ fn render_request_body(entry: &Entry) -> Vec<Line<'static>> {
         match entry.read_body_file_preview() {
             Some(Ok(content)) => {
                 for line in content.lines().take(200) {
-                    lines.push(Line::from(line.to_string()));
+                    if bf.resolve_variables {
+                        lines.push(Line::from(highlight_template_spans(line, env)));
+                    } else {
+                        lines.push(Line::from(line.to_string()));
+                    }
                 }
             }
             Some(Err(err)) => {
@@ -765,7 +818,7 @@ fn render_request_body(entry: &Entry) -> Vec<Line<'static>> {
 
     formatted
         .lines()
-        .map(|line| Line::from(highlight_template_spans(line)))
+        .map(|line| Line::from(highlight_template_spans(line, env)))
         .collect()
 }
 
@@ -955,6 +1008,7 @@ fn draw_response(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
             lines.extend(render_kv_rows(
                 &record.headers,
                 "(no response headers)",
+                None,
                 None,
             ));
         }
@@ -1897,5 +1951,123 @@ mod tests {
         assert!(!app.env_picker_open());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn find_token_style(app: &App, width: u16, height: u16, token: &str) -> Option<(Color, Color)> {
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw(frame, app);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let w = buffer.area().width as usize;
+        let h = buffer.area().height as usize;
+        for y in 0..h {
+            let row: String = (0..w)
+                .map(|x| buffer[(x as u16, y as u16)].symbol())
+                .collect();
+            if let Some(byte_idx) = row.find(token) {
+                let col = row[..byte_idx].chars().count() as u16;
+                let cell = &buffer[(col, y as u16)];
+                return Some((cell.fg, cell.bg));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn invalid_and_unresolved_variables_are_highlighted_in_red() {
+        let root = std::env::temp_dir().join(format!("yap-ui-var-hl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("api")).unwrap();
+        std::fs::write(
+            root.join(PUBLIC_ENV_FILE),
+            r#"{"dev": {"host": "https://dev.test"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("api/check.http"),
+            concat!(
+                "@file_var = ok\n\n",
+                "### Check vars\n",
+                "POST {{host}}/{{missing_path}}?a={{file_var}}&b={{bad_param}}\n",
+                "X-Valid: {{$uuid}}\n",
+                "X-Invalid: {{$bogus}}\n",
+                "X-Malformed: {{bad name}}\n\n",
+                "{\"ok\": \"{{host}}\", \"err\": \"{{missing_body}}\"}\n",
+            ),
+        )
+        .unwrap();
+
+        let ws = Workspace::load(&root).unwrap();
+        let mut app = App::load_workspace(ws, None).unwrap();
+
+        // With no environment selected: `{{host}}` and `{{missing_path}}` are red-highlighted.
+        assert_eq!(
+            find_token_style(&app, 140, 28, "{{host}}"),
+            Some((Color::White, Color::Red))
+        );
+        assert_eq!(
+            find_token_style(&app, 140, 28, "{{missing_path}}"),
+            Some((Color::White, Color::Red))
+        );
+        // Valid dynamic `{{$uuid}}` is yellow; unknown `{{$bogus}}` and malformed `{{bad name}}` are red.
+        assert_eq!(
+            find_token_style(&app, 140, 28, "{{$uuid}}"),
+            Some((Color::Yellow, Color::Reset))
+        );
+        assert_eq!(
+            find_token_style(&app, 140, 28, "{{$bogus}}"),
+            Some((Color::White, Color::Red))
+        );
+        assert_eq!(
+            find_token_style(&app, 140, 28, "{{bad name}}"),
+            Some((Color::White, Color::Red))
+        );
+
+        // Select `dev` env: `{{host}}` turns yellow while `{{missing_path}}` stays red.
+        app.handle_key(KeyCode::Char('e'), KeyModifiers::NONE);
+        assert_eq!(app.env_name(), Some("dev"));
+        assert_eq!(
+            find_token_style(&app, 140, 28, "{{host}}"),
+            Some((Color::Yellow, Color::Reset))
+        );
+        assert_eq!(
+            find_token_style(&app, 140, 28, "{{missing_path}}"),
+            Some((Color::White, Color::Red))
+        );
+
+        // Params tab: file-level `@file_var` is yellow, missing `{{bad_param}}` is red.
+        app.handle_key(KeyCode::Char('2'), KeyModifiers::NONE);
+        assert_eq!(
+            find_token_style(&app, 140, 28, "{{file_var}}"),
+            Some((Color::Yellow, Color::Reset))
+        );
+        assert_eq!(
+            find_token_style(&app, 140, 28, "{{bad_param}}"),
+            Some((Color::White, Color::Red))
+        );
+
+        // Body tab: `{{host}}` is yellow, `{{missing_body}}` is red.
+        app.handle_key(KeyCode::Char('3'), KeyModifiers::NONE);
+        assert_eq!(
+            find_token_style(&app, 140, 28, "{{missing_body}}"),
+            Some((Color::White, Color::Red))
+        );
+
+        // Inline URL editing also highlights unresolved variables live.
+        app.handle_key(KeyCode::Char('u'), KeyModifiers::NONE);
+        assert_eq!(
+            find_token_style(&app, 140, 28, "{{missing_path}}"),
+            Some((Color::White, Color::Red))
+        );
+        assert_eq!(
+            find_token_style(&app, 140, 28, "{{host}}"),
+            Some((Color::Yellow, Color::Reset))
+        );
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }
