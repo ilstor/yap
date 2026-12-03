@@ -32,3 +32,11 @@ Authorization: Bearer {{auth_token}}
 ### Delete user
 DELETE {{base_url}}/users/{{user_id}}
 Authorization: Bearer {{auth_token}}
+
+### New user again
+POST https://example.com
+Content-Type: application/json
+
+{
+  "key": "value"
+}

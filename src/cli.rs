@@ -15,7 +15,7 @@ use yap::import;
 use yap::model::{Auth, Body, BodyLang, Collection, Environment, Header, RequestDef};
 use yap::output::{self, Palette};
 use yap::store::{Store, StoreError, slugify};
-use yap::ui;
+use yap::ui::{self, Theme};
 use yap::workspace::Workspace;
 
 const DEFAULT_COLLECTION: &str = "default";
@@ -391,6 +391,29 @@ pub(crate) struct RmArgs {
     collection: Option<String>,
 }
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemeArg {
+    Default,
+    Norton,
+    #[value(alias = "turbo")]
+    Borland,
+    #[value(alias = "amber-crt")]
+    Amber,
+    Dracula,
+}
+
+impl From<ThemeArg> for Theme {
+    fn from(value: ThemeArg) -> Theme {
+        match value {
+            ThemeArg::Default => Theme::Default,
+            ThemeArg::Norton => Theme::Norton,
+            ThemeArg::Borland => Theme::Borland,
+            ThemeArg::Amber => Theme::Amber,
+            ThemeArg::Dracula => Theme::Dracula,
+        }
+    }
+}
+
 #[derive(Args)]
 pub(crate) struct UiArgs {
     /// directory of JetBrains .http/.rest files to open (overrides auto-detection)
@@ -398,6 +421,9 @@ pub(crate) struct UiArgs {
     /// environment to resolve variables with (or set YAP_ENV)
     #[arg(short = 'e', long)]
     env: Option<String>,
+    /// color theme for the terminal UI (or set YAP_THEME)
+    #[arg(long, value_enum)]
+    theme: Option<ThemeArg>,
 }
 
 #[derive(Args)]
@@ -870,11 +896,19 @@ impl Ctx {
             Some(dir) => Some(Workspace::load(&dir)?),
             None => self.workspace.clone(),
         };
+        let theme = match args.theme {
+            Some(t) => t.into(),
+            None => match std::env::var("YAP_THEME") {
+                Ok(val) if !val.trim().is_empty() => Theme::parse(&val).map_err(anyhow::Error::msg)?,
+                _ => Theme::Default,
+            },
+        };
         ui::run(
             &self.store,
             ui::UiOptions {
                 env: args.env,
                 workspace,
+                theme,
             },
         )
     }
@@ -1534,5 +1568,20 @@ mod tests {
         let msg = not_found(&c, "two");
         assert!(msg.contains("no request `two`"));
         assert!(msg.contains("demo/one"));
+    }
+
+    #[test]
+    fn ui_theme_flag_parses_default_and_norton() {
+        let cli = Cli::try_parse_from(["yap", "ui", "--theme", "norton"]).unwrap();
+        match cli.command {
+            Command::Ui(args) => assert_eq!(args.theme, Some(ThemeArg::Norton)),
+            _ => panic!("expected Ui command"),
+        }
+
+        let cli = Cli::try_parse_from(["yap", "ui", "--theme", "default"]).unwrap();
+        match cli.command {
+            Command::Ui(args) => assert_eq!(args.theme, Some(ThemeArg::Default)),
+            _ => panic!("expected Ui command"),
+        }
     }
 }

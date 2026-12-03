@@ -1028,6 +1028,51 @@ pub fn replace_request_in_str(original: &str, http_req: &HttpRequest) -> String 
     result
 }
 
+/// Remove a single [`HttpRequest`] block from its `.http` file text while
+/// leaving file-level variables, comments, and sibling requests untouched.
+pub fn remove_request_in_str(original: &str, http_req: &HttpRequest) -> String {
+    let eol = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let has_bom = original.starts_with('\u{feff}');
+    let body = original.strip_prefix('\u{feff}').unwrap_or(original);
+    let raw_lines: Vec<&str> = body.lines().collect();
+
+    let start_idx = http_req.line_start.saturating_sub(1).min(raw_lines.len());
+    let mut end_idx = http_req.line_end.min(raw_lines.len());
+
+    // Skip trailing blank lines immediately following the removed block.
+    while end_idx < raw_lines.len() && raw_lines[end_idx].trim().is_empty() {
+        end_idx += 1;
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in &raw_lines[..start_idx] {
+        out_lines.push((*line).to_string());
+    }
+    // Trim extra blank lines at the seam if nothing follows.
+    if end_idx >= raw_lines.len() {
+        while out_lines.last().is_some_and(|l| l.trim().is_empty()) {
+            out_lines.pop();
+        }
+    }
+    for line in &raw_lines[end_idx..] {
+        out_lines.push((*line).to_string());
+    }
+
+    let mut result = String::new();
+    if has_bom {
+        result.push('\u{feff}');
+    }
+    if !out_lines.is_empty() {
+        result.push_str(&out_lines.join(eol));
+        result.push_str(eol);
+    }
+    result
+}
+
 /// Atomically save an updated [`HttpRequest`] back into its `.http` file on disk.
 pub fn save_http_request(path: &Path, http_req: &HttpRequest) -> Result<()> {
     let display = path.display().to_string();

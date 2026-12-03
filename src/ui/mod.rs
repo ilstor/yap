@@ -7,8 +7,10 @@
 
 mod app;
 mod render;
+mod theme;
 
 pub use app::{App, BODY_VIEW_CAP};
+pub use theme::Theme;
 
 use std::io::IsTerminal;
 use std::sync::mpsc;
@@ -31,6 +33,7 @@ use crate::workspace::Workspace;
 pub struct UiOptions {
     pub env: Option<String>,
     pub workspace: Option<Workspace>,
+    pub theme: Theme,
 }
 
 /// Anything the background worker can come back with.
@@ -56,6 +59,7 @@ pub fn run(store: &Store, options: UiOptions) -> Result<()> {
         Some(workspace) => App::load_workspace(workspace, options.env.as_deref())?,
         None => App::load(store, options.env.as_deref())?,
     };
+    app.set_theme(options.theme);
 
     // installs raw mode, the alternate screen and a panic hook that puts the
     // terminal back the way it was found. try_init rather than init so that a
@@ -96,9 +100,13 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io
         terminal.draw(|frame| {
             hit_map = render::draw(frame, app);
         })?;
+        app.sync_scroll_bounds(hit_map.request_max_scroll, hit_map.response_max_scroll);
         if app.quit {
+            app.flush_dirty_quietly();
             return Ok(());
         }
+
+        app.maybe_autosave();
 
         // a response that arrived since the last frame
         if let Ok(message) = rx.try_recv() {

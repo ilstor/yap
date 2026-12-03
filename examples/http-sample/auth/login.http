@@ -2,8 +2,8 @@
 
 ### Login with credentials
 # @no-redirect
-# @timeout 10 s
-POST {{httpbin}}/{{auth_path}}/login
+# @timeout 10000
+GET {{httpbin}}/{{auth_path}}/login
 Content-Type: application/json
 Accept: application/json
 X-Client: {{app_name}}

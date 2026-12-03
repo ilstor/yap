@@ -3,10 +3,12 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
+use super::theme::Theme;
 use crate::engine::{self, PreparedRequest};
 use crate::fmt;
 use crate::http_file::{BodyFile, EnvEntry, HttpEnv};
@@ -18,11 +20,15 @@ use crate::workspace::{TargetIndex, Workspace};
 /// response should not be re-wrapped every frame.
 pub const BODY_VIEW_CAP: usize = 256 * 1024;
 
-const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+/// Idle time after an edit before changes are automatically persisted to disk.
+const AUTOSAVE_DELAY: Duration = Duration::from_secs(2);
+
+pub(super) const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
     List,
+    Url,
     Request,
     Response,
 }
@@ -199,9 +205,11 @@ impl Entry {
 /// Kind of visual row in the left sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowKind {
-    /// Folder / collection header (`▾ users/` or `▸ users/ (3)`).
-    Collection { collapsed: bool, count: usize },
-    /// Secondary `.http` filename divider when a folder contains multiple files.
+    /// Parent directory entry (`..`) to navigate up one level.
+    ParentDir,
+    /// Subdirectory / collection entry (`users/`).
+    Dir,
+    /// `.http` filename header inside a directory.
     File,
     /// Individual request entry.
     Request,
@@ -221,11 +229,38 @@ pub struct Row {
     pub nav_index: Option<usize>,
 }
 
+/// What the contextual Add dialog (`Space` in Collections) can create.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddKind {
+    /// Append a new request/script to the currently selected `.http` file (or store collection).
+    Request,
+    /// Create a new `.http` file with a sample POST request in the current folder.
+    HttpFile,
+    /// Create a new folder in the current directory (or a new collection in the JSON store).
+    Folder,
+}
+
+/// Active step inside the contextual Add dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddStep {
+    Choose {
+        options: Vec<AddKind>,
+        cursor: usize,
+    },
+    Input {
+        kind: AddKind,
+        options: Vec<AddKind>,
+        value: String,
+        cursor: usize,
+    },
+}
+
 /// Clickable screen regions recorded during the most recent frame draw so
 /// [`App::handle_mouse`] can hit-test without knowing layout geometry.
 #[derive(Debug, Clone, Default)]
 pub struct HitMap {
     pub sidebar_toggle: Rect,
+    pub theme_badge: Rect,
     pub env_badge: Rect,
     pub list_area: Rect,
     pub list_inner: Rect,
@@ -238,13 +273,42 @@ pub struct HitMap {
     pub request_area: Rect,
     pub request_inner: Rect,
     pub request_scroll_offset: usize,
+    pub request_max_scroll: u16,
     pub kv_edit_text: Rect,
     pub body_editor_inner: Rect,
     pub body_editor_scroll: usize,
     pub request_tabs: Vec<(Rect, RequestTab)>,
     pub response_area: Rect,
+    pub response_max_scroll: u16,
     pub response_tabs: Vec<(Rect, ResponseTab)>,
     pub env_modal: Option<EnvModalHitMap>,
+    pub theme_modal: Option<ThemeModalHitMap>,
+    pub method_modal: Option<MethodModalHitMap>,
+    pub add_modal: Option<AddModalHitMap>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AddModalHitMap {
+    pub popup: Rect,
+    pub options_inner: Rect,
+    pub confirm_button: Rect,
+    pub cancel_button: Rect,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MethodModalHitMap {
+    pub popup: Rect,
+    pub methods_inner: Rect,
+    pub apply_button: Rect,
+    pub close_button: Rect,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ThemeModalHitMap {
+    pub popup: Rect,
+    pub themes_inner: Rect,
+    pub apply_button: Rect,
+    pub close_button: Rect,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -265,12 +329,12 @@ fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
         && row < rect.y.saturating_add(rect.height)
 }
 
-/// Selectable item in the left sidebar: either a request entry or a collapsed
-/// collection folder (so the user can expand it back with Enter/Space/Right).
+/// Selectable item in the left sidebar: `..`, a directory, or a request entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NavItem {
+    ParentDir,
+    Dir(String),
     Request(usize),
-    CollapsedCollection(String),
 }
 
 enum Source {
@@ -298,7 +362,18 @@ pub struct App {
     env_picker_cursor: usize,
     env_picker_reveal_secrets: bool,
 
-    collapsed: HashSet<String>,
+    theme_picker_open: bool,
+    theme_picker_cursor: usize,
+    theme_picker_previous: Theme,
+
+    method_picker_open: bool,
+    method_picker_cursor: usize,
+
+    add_dialog: Option<AddStep>,
+    /// All known directory / collection paths (including newly created empty folders).
+    known_dirs: Vec<String>,
+
+    current_dir: String,
     sidebar_collapsed: bool,
     filter: String,
     filtering: bool,
@@ -309,11 +384,13 @@ pub struct App {
     request_tab: RequestTab,
     last_stored_tab: RequestTab,
     request_scroll: u16,
+    request_max_scroll: Option<u16>,
     header_cursor: usize,
     param_cursor: usize,
     prepared: Option<Result<PreparedRequest, String>>,
 
     dirty: HashSet<usize>,
+    last_edit_at: Option<Instant>,
     edit: EditMode,
     editor_requested: bool,
     mouse_capture: bool,
@@ -323,10 +400,12 @@ pub struct App {
     pending: bool,
     spinner: usize,
     response_scroll: u16,
+    response_max_scroll: Option<u16>,
 
     message: Option<String>,
     run_requested: bool,
     show_help: bool,
+    theme: Theme,
 
     pub quit: bool,
 }
@@ -335,7 +414,9 @@ impl App {
     /// Load from the legacy JSON [`Store`].
     pub fn load(store: &Store, env: Option<&str>) -> anyhow::Result<App> {
         let mut entries = Vec::new();
+        let mut known_dirs = Vec::new();
         for collection in store.list_collections()? {
+            known_dirs.push(collection.name.clone());
             for request in collection.requests {
                 entries.push(Entry {
                     collection: collection.name.clone(),
@@ -357,6 +438,7 @@ impl App {
             Source::Store(store.clone()),
             entries,
             HashSet::new(),
+            known_dirs,
             env_names,
             env,
         )
@@ -365,11 +447,13 @@ impl App {
     /// Load from a JetBrains `.http` [`Workspace`], representing folders as
     /// collections and `http-client*.env.json` as switchable environments.
     pub fn load_workspace(workspace: Workspace, env: Option<&str>) -> anyhow::Result<App> {
-        let (entries, multi_file_collections, env_names) = Self::extract_workspace(&workspace)?;
+        let (entries, multi_file_collections, known_dirs, env_names) =
+            Self::extract_workspace(&workspace)?;
         Self::from_loaded(
             Source::Workspace(workspace),
             entries,
             multi_file_collections,
+            known_dirs,
             env_names,
             env,
         )
@@ -377,7 +461,7 @@ impl App {
 
     fn extract_workspace(
         workspace: &Workspace,
-    ) -> anyhow::Result<(Vec<Entry>, HashSet<String>, Vec<String>)> {
+    ) -> anyhow::Result<(Vec<Entry>, HashSet<String>, Vec<String>, Vec<String>)> {
         let mut entries = Vec::new();
         let mut multi_file = HashSet::new();
 
@@ -404,6 +488,9 @@ impl App {
             }
         }
 
+        let mut known_dirs = Vec::new();
+        collect_workspace_dirs(&workspace.root, &workspace.root, &mut known_dirs);
+
         let env_names: Vec<String> = workspace
             .all_envs()?
             .environments
@@ -411,13 +498,14 @@ impl App {
             .map(|e| e.name)
             .collect();
 
-        Ok((entries, multi_file, env_names))
+        Ok((entries, multi_file, known_dirs, env_names))
     }
 
     fn from_loaded(
         source: Source,
         entries: Vec<Entry>,
         multi_file_collections: HashSet<String>,
+        known_dirs: Vec<String>,
         env_names: Vec<String>,
         env: Option<&str>,
     ) -> anyhow::Result<App> {
@@ -442,7 +530,14 @@ impl App {
             env_picker_open: false,
             env_picker_cursor: env_index.map_or(0, |i| i + 1),
             env_picker_reveal_secrets: false,
-            collapsed: HashSet::new(),
+            theme_picker_open: false,
+            theme_picker_cursor: 0,
+            theme_picker_previous: Theme::Default,
+            method_picker_open: false,
+            method_picker_cursor: 0,
+            add_dialog: None,
+            known_dirs,
+            current_dir: String::new(),
             sidebar_collapsed: false,
             filter: String::new(),
             filtering: false,
@@ -452,10 +547,12 @@ impl App {
             request_tab: RequestTab::Headers,
             last_stored_tab: RequestTab::Headers,
             request_scroll: 0,
+            request_max_scroll: None,
             header_cursor: 0,
             param_cursor: 0,
             prepared: None,
             dirty: HashSet::new(),
+            last_edit_at: None,
             edit: EditMode::None,
             editor_requested: false,
             mouse_capture: true,
@@ -464,9 +561,11 @@ impl App {
             pending: false,
             spinner: 0,
             response_scroll: 0,
+            response_max_scroll: None,
             message: None,
             run_requested: false,
             show_help: false,
+            theme: Theme::Default,
             quit: false,
         };
         app.load_environment();
@@ -480,16 +579,20 @@ impl App {
         let current_env = self.env_name().map(str::to_string);
         let result: anyhow::Result<()> = match &self.source {
             Source::Workspace(ws) => Workspace::load(&ws.root).and_then(|fresh| {
-                let (entries, multi_file, env_names) = Self::extract_workspace(&fresh)?;
+                let (entries, multi_file, known_dirs, env_names) =
+                    Self::extract_workspace(&fresh)?;
                 self.source = Source::Workspace(fresh);
                 self.entries = entries;
                 self.multi_file_collections = multi_file;
+                self.known_dirs = known_dirs;
                 self.env_names = env_names;
                 Ok(())
             }),
             Source::Store(store) => (|| {
                 let mut entries = Vec::new();
+                let mut known_dirs = Vec::new();
                 for collection in store.list_collections()? {
+                    known_dirs.push(collection.name.clone());
                     for request in collection.requests {
                         entries.push(Entry {
                             collection: collection.name.clone(),
@@ -506,6 +609,7 @@ impl App {
                     store.list_envs()?.into_iter().map(|e| e.name).collect();
                 env_names.sort();
                 self.entries = entries;
+                self.known_dirs = known_dirs;
                 self.env_names = env_names;
                 Ok(())
             })(),
@@ -562,6 +666,530 @@ impl App {
 
     pub fn variable_count(&self) -> usize {
         self.env_entries.len()
+    }
+
+    pub fn theme(&self) -> Theme {
+        self.theme
+    }
+
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+    }
+
+    pub fn cycle_theme(&mut self) {
+        self.theme = self.theme.next();
+        self.note(&format!("theme: {}", self.theme.name()));
+    }
+
+    pub fn theme_picker_open(&self) -> bool {
+        self.theme_picker_open
+    }
+
+    pub fn theme_picker_cursor(&self) -> usize {
+        self.theme_picker_cursor
+    }
+
+    pub fn open_theme_picker(&mut self) {
+        self.theme_picker_previous = self.theme;
+        self.theme_picker_cursor = Theme::ALL
+            .iter()
+            .position(|&t| t == self.theme)
+            .unwrap_or(0);
+        self.theme_picker_open = true;
+        self.message = None;
+    }
+
+    fn preview_theme_at(&mut self, index: usize) {
+        self.theme_picker_cursor = index;
+        if let Some(&theme) = Theme::ALL.get(index) {
+            self.theme = theme;
+        }
+    }
+
+    fn confirm_theme_picker(&mut self) {
+        self.theme_picker_open = false;
+        self.apply_theme_at(self.theme_picker_cursor);
+    }
+
+    fn cancel_theme_picker(&mut self) {
+        self.theme_picker_open = false;
+        self.theme = self.theme_picker_previous;
+    }
+
+    pub fn add_dialog(&self) -> Option<&AddStep> {
+        self.add_dialog.as_ref()
+    }
+
+    pub fn add_dialog_open(&self) -> bool {
+        self.add_dialog.is_some()
+    }
+
+    /// Context label shown next to `AddKind::Request` in the Add dialog.
+    pub fn add_request_target_label(&self) -> Option<String> {
+        let entry = self.selected_entry()?;
+        Some(match &entry.file {
+            Some(file) => file.clone(),
+            None => entry.collection.clone(),
+        })
+    }
+
+    pub fn open_add_dialog(&mut self) {
+        let mut options = Vec::new();
+        // Contextual: only allow adding a request/script when a request (inside a file/collection)
+        // is selected — not when a folder or `..` is selected.
+        if matches!(self.nav_items.get(self.selected), Some(NavItem::Request(_))) {
+            options.push(AddKind::Request);
+        }
+        if self.is_workspace() {
+            options.push(AddKind::HttpFile);
+        }
+        options.push(AddKind::Folder);
+
+        self.add_dialog = Some(AddStep::Choose { options, cursor: 0 });
+        self.message = None;
+    }
+
+    fn execute_add(&mut self, kind: AddKind, raw_name: &str) -> bool {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            self.note("name cannot be empty");
+            return false;
+        }
+        if matches!(kind, AddKind::HttpFile | AddKind::Folder)
+            && (name.contains('/')
+                || name.contains('\\')
+                || name == "."
+                || name == ".."
+                || name.contains(".."))
+        {
+            self.note("name must not contain path separators or `..`");
+            return false;
+        }
+
+        self.flush_dirty_quietly();
+
+        match kind {
+            AddKind::Request => self.create_new_request(name),
+            AddKind::HttpFile => self.create_new_http_file(name),
+            AddKind::Folder => self.create_new_folder(name),
+        }
+    }
+
+    fn current_workspace_disk_dir(&self) -> Option<PathBuf> {
+        let Source::Workspace(ws) = &self.source else {
+            return None;
+        };
+        if self.current_dir.is_empty() {
+            return Some(ws.root.clone());
+        }
+        if let Some(col) = ws.collections.iter().find(|c| c.name == self.current_dir) {
+            return Some(col.dir.clone());
+        }
+        Some(ws.root.join(&self.current_dir))
+    }
+
+    fn create_new_request(&mut self, name: &str) -> bool {
+        let Some(entry) = self.selected_entry().cloned() else {
+            self.note("select a request inside a file to add a new script");
+            return false;
+        };
+        match &self.source {
+            Source::Workspace(_) => {
+                let Some(file_path) = entry.file_path else {
+                    self.note("cannot add script: no backing .http file");
+                    return false;
+                };
+                let existing = match fs::read_to_string(&file_path) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        self.note(&format!("could not read file: {err}"));
+                        return false;
+                    }
+                };
+                let sep = if existing.ends_with("\n\n") || existing.is_empty() {
+                    ""
+                } else if existing.ends_with('\n') {
+                    "\n"
+                } else {
+                    "\n\n"
+                };
+                let block = format!(
+                    "{existing}{sep}### {name}\nPOST https://example.com\nContent-Type: application/json\n\n{{\n  \"key\": \"value\"\n}}\n"
+                );
+                if let Err(err) = fs::write(&file_path, block) {
+                    self.note(&format!("could not write file: {err}"));
+                    return false;
+                }
+                self.reload();
+                if let Some(pos) = self.nav_items.iter().position(|item| {
+                    matches!(item, NavItem::Request(i) if self.entries[*i].request.name == name
+                        && self.entries[*i].file_path.as_ref() == Some(&file_path))
+                }) {
+                    self.selected = pos;
+                    self.load_environment();
+                    self.recompute_prepared();
+                }
+                self.note(&format!("added request `{name}`"));
+                true
+            }
+            Source::Store(store) => {
+                let col_name = entry.collection;
+                let res = (|| -> anyhow::Result<()> {
+                    let mut collections = store.list_collections()?;
+                    let col = collections
+                        .iter_mut()
+                        .find(|c| c.name == col_name)
+                        .ok_or_else(|| anyhow::anyhow!("collection `{col_name}` not found"))?;
+                    let mut req = RequestDef::new(name, "POST", "https://example.com");
+                    req.headers.push(Header {
+                        name: "Content-Type".into(),
+                        value: "application/json".into(),
+                    });
+                    req.body = Some(Body {
+                        lang: BodyLang::Json,
+                        content: "{\n  \"key\": \"value\"\n}".into(),
+                    });
+                    col.requests.push(req);
+                    store.save_collection(col)?;
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => {
+                        self.reload();
+                        if let Some(pos) = self.nav_items.iter().position(|item| {
+                            matches!(item, NavItem::Request(i) if self.entries[*i].request.name == name)
+                        }) {
+                            self.selected = pos;
+                            self.load_environment();
+                            self.recompute_prepared();
+                        }
+                        self.note(&format!("added request `{name}`"));
+                        true
+                    }
+                    Err(err) => {
+                        self.note(&format!("could not add request: {err}"));
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    fn create_new_http_file(&mut self, name: &str) -> bool {
+        let Some(dir) = self.current_workspace_disk_dir() else {
+            self.note(".http files are only supported in workspace mode");
+            return false;
+        };
+        let filename = if name.ends_with(".http") || name.ends_with(".rest") {
+            name.to_string()
+        } else {
+            format!("{name}.http")
+        };
+        let path = dir.join(&filename);
+        if path.exists() {
+            self.note(&format!("file `{filename}` already exists"));
+            return false;
+        }
+        let sample = "### Sample POST request\nPOST https://example.com\nContent-Type: application/json\n\n{\n  \"key\": \"value\"\n}\n";
+        if let Err(err) = fs::write(&path, sample) {
+            self.note(&format!("could not create `{filename}`: {err}"));
+            return false;
+        }
+        self.reload();
+        if let Some(entry_idx) = self
+            .entries
+            .iter()
+            .position(|e| e.file_path.as_ref() == Some(&path))
+        {
+            let target_col = self.entries[entry_idx].collection.clone();
+            if self.current_dir != target_col {
+                self.current_dir = target_col;
+                self.rebuild_nav();
+            }
+            if let Some(pos) = self
+                .nav_items
+                .iter()
+                .position(|item| matches!(item, NavItem::Request(i) if *i == entry_idx))
+            {
+                self.selected = pos;
+                self.load_environment();
+                self.recompute_prepared();
+            }
+        }
+        self.note(&format!("created `{filename}`"));
+        true
+    }
+
+    fn create_new_folder(&mut self, name: &str) -> bool {
+        match &self.source {
+            Source::Workspace(_) => {
+                let Some(dir) = self.current_workspace_disk_dir() else {
+                    return false;
+                };
+                let target = dir.join(name);
+                if target.exists() {
+                    self.note(&format!("folder `{name}` already exists"));
+                    return false;
+                }
+                if let Err(err) = fs::create_dir_all(&target) {
+                    self.note(&format!("could not create folder `{name}`: {err}"));
+                    return false;
+                }
+                let expected_rel = if self.current_dir.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{}/{name}", self.current_dir)
+                };
+                self.reload();
+                if let Some(pos) = self
+                    .nav_items
+                    .iter()
+                    .position(|item| matches!(item, NavItem::Dir(d) if d == &expected_rel))
+                {
+                    self.selected = pos;
+                    self.load_environment();
+                    self.recompute_prepared();
+                }
+                self.note(&format!("created folder `{name}/`"));
+                true
+            }
+            Source::Store(store) => {
+                let col = crate::model::Collection::new(name);
+                if let Err(err) = store.save_collection(&col) {
+                    self.note(&format!("could not create collection `{name}`: {err}"));
+                    return false;
+                }
+                self.reload();
+                if let Some(pos) = self
+                    .nav_items
+                    .iter()
+                    .position(|item| matches!(item, NavItem::Dir(d) if d == name))
+                {
+                    self.selected = pos;
+                    self.load_environment();
+                    self.recompute_prepared();
+                }
+                self.note(&format!("created collection `{name}/`"));
+                true
+            }
+        }
+    }
+
+    pub fn duplicate_selected_request(&mut self) {
+        // Only works when a request/script is selected — never on directories or `..`.
+        let Some(&NavItem::Request(idx)) = self.nav_items.get(self.selected) else {
+            return;
+        };
+        self.flush_dirty_quietly();
+        let Some(entry) = self.entries.get(idx).cloned() else {
+            return;
+        };
+
+        let existing_names: HashSet<String> = self
+            .entries
+            .iter()
+            .filter(|e| e.collection == entry.collection && e.file_path == entry.file_path)
+            .map(|e| e.request.name.clone())
+            .collect();
+        let new_name = unique_copy_name(&entry.request.name, &existing_names);
+
+        match (&self.source, entry.workspace_target) {
+            (Source::Workspace(ws), Some(ti)) => {
+                let Some(file) = ws
+                    .collections
+                    .get(ti.collection)
+                    .and_then(|c| c.files.get(ti.file))
+                else {
+                    return;
+                };
+                let Some(orig) = file.parsed.requests.get(ti.request) else {
+                    return;
+                };
+                let file_path = file.path.clone();
+                let mut copy = orig.clone();
+                copy.has_separator = true;
+                copy.request.id = uuid::Uuid::new_v4().to_string();
+                copy.request.name = new_name.clone();
+                let formatted = crate::http_file::format_request_block(&copy);
+
+                let existing = match fs::read_to_string(&file_path) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        self.note(&format!("could not read file: {err}"));
+                        return;
+                    }
+                };
+                let sep = if existing.ends_with("\n\n") || existing.is_empty() {
+                    ""
+                } else if existing.ends_with('\n') {
+                    "\n"
+                } else {
+                    "\n\n"
+                };
+                let updated = format!("{existing}{sep}{formatted}\n");
+                if let Err(err) = fs::write(&file_path, updated) {
+                    self.note(&format!("could not write file: {err}"));
+                    return;
+                }
+                self.reload();
+                if let Some(pos) = self.nav_items.iter().position(|item| {
+                    matches!(item, NavItem::Request(i) if self.entries[*i].request.name == new_name
+                        && self.entries[*i].file_path.as_ref() == Some(&file_path))
+                }) {
+                    self.selected = pos;
+                    self.load_environment();
+                    self.recompute_prepared();
+                }
+                self.note(&format!("duplicated as `{new_name}`"));
+            }
+            (Source::Store(store), _) => {
+                let col_name = entry.collection.clone();
+                let orig_id = entry.request.id.clone();
+                let mut dup = entry.request.clone();
+                dup.id = uuid::Uuid::new_v4().to_string();
+                dup.name = new_name.clone();
+                let res = (|| -> anyhow::Result<()> {
+                    let mut collections = store.list_collections()?;
+                    let col = collections
+                        .iter_mut()
+                        .find(|c| c.name == col_name)
+                        .ok_or_else(|| anyhow::anyhow!("collection `{col_name}` not found"))?;
+                    if let Some(pos) = col.requests.iter().position(|r| r.id == orig_id) {
+                        col.requests.insert(pos + 1, dup);
+                    } else {
+                        col.requests.push(dup);
+                    }
+                    store.save_collection(col)?;
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => {
+                        self.reload();
+                        if let Some(pos) = self.nav_items.iter().position(|item| {
+                            matches!(item, NavItem::Request(i) if self.entries[*i].request.name == new_name)
+                        }) {
+                            self.selected = pos;
+                            self.load_environment();
+                            self.recompute_prepared();
+                        }
+                        self.note(&format!("duplicated as `{new_name}`"));
+                    }
+                    Err(err) => self.note(&format!("could not duplicate: {err}")),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn delete_selected_request(&mut self) {
+        // Only works when a request/script is selected — never on directories or `..`.
+        let Some(&NavItem::Request(idx)) = self.nav_items.get(self.selected) else {
+            return;
+        };
+        self.dirty.remove(&idx);
+        self.flush_dirty_quietly();
+        let Some(entry) = self.entries.get(idx).cloned() else {
+            return;
+        };
+        let req_name = entry.request.name.clone();
+
+        match (&self.source, entry.workspace_target) {
+            (Source::Workspace(ws), Some(ti)) => {
+                let Some(file) = ws
+                    .collections
+                    .get(ti.collection)
+                    .and_then(|c| c.files.get(ti.file))
+                else {
+                    return;
+                };
+                let Some(orig) = file.parsed.requests.get(ti.request) else {
+                    return;
+                };
+                let file_path = file.path.clone();
+                let orig = orig.clone();
+                let existing = match fs::read_to_string(&file_path) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        self.note(&format!("could not read file: {err}"));
+                        return;
+                    }
+                };
+                let updated = crate::http_file::remove_request_in_str(&existing, &orig);
+                if let Err(err) = fs::write(&file_path, updated) {
+                    self.note(&format!("could not write file: {err}"));
+                    return;
+                }
+                self.reload();
+                self.note(&format!("deleted `{req_name}`"));
+            }
+            (Source::Store(store), _) => {
+                let col_name = entry.collection.clone();
+                let req_id = entry.request.id.clone();
+                let res = (|| -> anyhow::Result<()> {
+                    let mut collections = store.list_collections()?;
+                    let col = collections
+                        .iter_mut()
+                        .find(|c| c.name == col_name)
+                        .ok_or_else(|| anyhow::anyhow!("collection `{col_name}` not found"))?;
+                    if let Some(pos) = col
+                        .requests
+                        .iter()
+                        .position(|r| r.id == req_id || r.name == req_name)
+                    {
+                        col.requests.remove(pos);
+                        store.save_collection(col)?;
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => {
+                        self.reload();
+                        self.note(&format!("deleted `{req_name}`"));
+                    }
+                    Err(err) => self.note(&format!("could not delete: {err}")),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn method_picker_open(&self) -> bool {
+        self.method_picker_open
+    }
+
+    pub fn method_picker_cursor(&self) -> usize {
+        self.method_picker_cursor
+    }
+
+    pub fn open_method_picker(&mut self) {
+        let Some(entry) = self.selected_entry() else {
+            return;
+        };
+        self.method_picker_cursor = METHODS
+            .iter()
+            .position(|m| m.eq_ignore_ascii_case(&entry.request.method))
+            .unwrap_or(0);
+        self.method_picker_open = true;
+        self.message = None;
+    }
+
+    fn set_method(&mut self, method: &str) {
+        let Some(idx) = self.selected_entry_index() else {
+            return;
+        };
+        if self.entries[idx].request.method != method {
+            self.entries[idx].request.method = method.to_string();
+            self.mark_dirty(idx);
+            self.recompute_prepared();
+            self.note(&format!("method: {method}"));
+        }
+    }
+
+    fn apply_theme_at(&mut self, index: usize) {
+        if let Some(&theme) = Theme::ALL.get(index) {
+            self.theme = theme;
+            self.note(&format!("theme: {}", self.theme.name()));
+        }
     }
 
     pub fn env_picker_open(&self) -> bool {
@@ -723,22 +1351,87 @@ impl App {
             .collect()
     }
 
+    pub fn current_dir(&self) -> &str {
+        &self.current_dir
+    }
+
+    pub fn enter_dir(&mut self, dir: &str) {
+        self.flush_dirty_quietly();
+        self.current_dir = dir.to_string();
+        self.rebuild_nav();
+        // Land on the first directory or request below `..` when available.
+        if !self.current_dir.is_empty() && self.nav_items.len() > 1 {
+            self.selected = 1;
+            self.load_environment();
+            self.recompute_prepared();
+        }
+    }
+
+    pub fn go_up_dir(&mut self) {
+        if self.current_dir.is_empty() {
+            return;
+        }
+        self.flush_dirty_quietly();
+        let prev = self.current_dir.clone();
+        self.current_dir = match self.current_dir.rsplit_once('/') {
+            Some((parent, _)) => parent.to_string(),
+            None => String::new(),
+        };
+        self.rebuild_nav();
+        if let Some(pos) = self
+            .nav_items
+            .iter()
+            .position(|item| matches!(item, NavItem::Dir(d) if d == &prev))
+        {
+            self.selected = pos;
+            self.load_environment();
+            self.recompute_prepared();
+        }
+    }
+
     fn rebuild_nav(&mut self) {
         let prev_item = self.nav_items.get(self.selected).cloned();
         let filtering = !self.filter.trim().is_empty();
-        let matching = self.matching_entry_indices();
 
         let mut nav = Vec::new();
-        let mut seen_collapsed: HashSet<String> = HashSet::new();
-
-        for idx in matching {
-            let col = &self.entries[idx].collection;
-            if !filtering && self.collapsed.contains(col) {
-                if seen_collapsed.insert(col.clone()) {
-                    nav.push(NavItem::CollapsedCollection(col.clone()));
-                }
-            } else {
+        if filtering {
+            for idx in self.matching_entry_indices() {
                 nav.push(NavItem::Request(idx));
+            }
+        } else {
+            if !self.current_dir.is_empty() {
+                nav.push(NavItem::ParentDir);
+            }
+            let prefix = if self.current_dir.is_empty() {
+                String::new()
+            } else {
+                format!("{}/", self.current_dir)
+            };
+            let mut seen_dirs: HashSet<String> = HashSet::new();
+            for col in self
+                .entries
+                .iter()
+                .map(|e| e.collection.as_str())
+                .chain(self.known_dirs.iter().map(String::as_str))
+            {
+                if let Some(rest) = col.strip_prefix(&prefix)
+                    && !rest.is_empty()
+                {
+                    let child = rest.split('/').next().unwrap_or(rest);
+                    let full_path = if prefix.is_empty() {
+                        child.to_string()
+                    } else {
+                        format!("{prefix}{child}")
+                    };
+                    if seen_dirs.insert(full_path.clone()) {
+                        nav.push(NavItem::Dir(full_path));
+                    }
+                }
+            }
+            for (idx, entry) in self.entries.iter().enumerate() {
+                if entry.collection == self.current_dir {
+                    nav.push(NavItem::Request(idx));
+                }
             }
         }
 
@@ -749,63 +1442,133 @@ impl App {
             self.selected = pos;
         } else if self.selected >= self.nav_items.len() {
             self.selected = self.nav_items.len().saturating_sub(1);
+        } else if !self.current_dir.is_empty()
+            && self.selected == 0
+            && self.nav_items.len() > 1
+        {
+            self.selected = 1;
         }
         self.load_environment();
         self.recompute_prepared();
     }
 
-    /// Rows in visual order, grouped by folder/collection (and `.http` file
-    /// when a folder contains multiple files), with the current selection marked.
+    /// Rows in visual order: when filtering, matching requests grouped by
+    /// collection; otherwise Norton-Commander-style `..`, subdirectories, and
+    /// `.http` files with their expanded selectable requests.
     pub fn rows(&self) -> Vec<Row> {
         let filtering = !self.filter.trim().is_empty();
-        let matching = self.matching_entry_indices();
-
-        // Precompute counts per collection for collapsed folder badges.
-        let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-        for &idx in &matching {
-            *counts
-                .entry(self.entries[idx].collection.as_str())
-                .or_insert(0) += 1;
-        }
-
         let mut rows = Vec::new();
-        let mut last_collection: Option<&str> = None;
-        let mut last_file: Option<&str> = None;
         let mut nav_pos = 0usize;
 
-        for idx in matching {
-            let entry = &self.entries[idx];
-            let col = entry.collection.as_str();
-            let is_collapsed = !filtering && self.collapsed.contains(col);
+        if filtering {
+            let matching = self.matching_entry_indices();
+            let mut last_collection: Option<&str> = None;
+            let mut last_file: Option<&str> = None;
 
-            if Some(col) != last_collection {
-                let selected = is_collapsed && nav_pos == self.selected;
+            for idx in matching {
+                let entry = &self.entries[idx];
+                let col = entry.collection.as_str();
+                if Some(col) != last_collection {
+                    rows.push(Row {
+                        kind: RowKind::Dir,
+                        header: true,
+                        label: entry.collection.clone(),
+                        method: String::new(),
+                        selected: false,
+                        has_scripts: false,
+                        dirty: false,
+                        nav_index: None,
+                    });
+                    last_collection = Some(col);
+                    last_file = None;
+                }
+                if let Some(file_name) = entry.file.as_deref()
+                    && Some(file_name) != last_file
+                {
+                    rows.push(Row {
+                        kind: RowKind::File,
+                        header: true,
+                        label: file_name.to_string(),
+                        method: String::new(),
+                        selected: false,
+                        has_scripts: false,
+                        dirty: false,
+                        nav_index: None,
+                    });
+                    last_file = Some(file_name);
+                }
                 rows.push(Row {
-                    kind: RowKind::Collection {
-                        collapsed: is_collapsed,
-                        count: counts.get(col).copied().unwrap_or(0),
-                    },
-                    header: true,
-                    label: entry.collection.clone(),
-                    method: String::new(),
-                    selected,
-                    has_scripts: false,
-                    dirty: false,
-                    nav_index: is_collapsed.then_some(nav_pos),
+                    kind: RowKind::Request,
+                    header: false,
+                    label: entry.request.name.clone(),
+                    method: entry.request.method.clone(),
+                    selected: nav_pos == self.selected,
+                    has_scripts: entry.script_count > 0,
+                    dirty: self.dirty.contains(&idx),
+                    nav_index: Some(nav_pos),
                 });
-                last_collection = Some(col);
-                last_file = None;
-                if is_collapsed {
+                nav_pos += 1;
+            }
+            return rows;
+        }
+
+        if !self.current_dir.is_empty() {
+            rows.push(Row {
+                kind: RowKind::ParentDir,
+                header: true,
+                label: "..".to_string(),
+                method: String::new(),
+                selected: nav_pos == self.selected,
+                has_scripts: false,
+                dirty: false,
+                nav_index: Some(nav_pos),
+            });
+            nav_pos += 1;
+        }
+
+        let prefix = if self.current_dir.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", self.current_dir)
+        };
+        let mut seen_dirs: HashSet<String> = HashSet::new();
+        for col in self
+            .entries
+            .iter()
+            .map(|e| e.collection.as_str())
+            .chain(self.known_dirs.iter().map(String::as_str))
+        {
+            if let Some(rest) = col.strip_prefix(&prefix)
+                && !rest.is_empty()
+            {
+                let child = rest.split('/').next().unwrap_or(rest);
+                let full_path = if prefix.is_empty() {
+                    child.to_string()
+                } else {
+                    format!("{prefix}{child}")
+                };
+                if seen_dirs.insert(full_path) {
+                    rows.push(Row {
+                        kind: RowKind::Dir,
+                        header: true,
+                        label: child.to_string(),
+                        method: String::new(),
+                        selected: nav_pos == self.selected,
+                        has_scripts: false,
+                        dirty: false,
+                        nav_index: Some(nav_pos),
+                    });
                     nav_pos += 1;
                 }
             }
+        }
 
-            if is_collapsed {
+        let mut last_file: Option<&str> = None;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if entry.collection != self.current_dir {
                 continue;
             }
-
-            if self.multi_file_collections.contains(col)
-                && let Some(file_name) = entry.file.as_deref()
+            if let Some(file_name) = entry.file.as_deref()
                 && Some(file_name) != last_file
             {
                 rows.push(Row {
@@ -820,7 +1583,6 @@ impl App {
                 });
                 last_file = Some(file_name);
             }
-
             rows.push(Row {
                 kind: RowKind::Request,
                 header: false,
@@ -833,6 +1595,7 @@ impl App {
             });
             nav_pos += 1;
         }
+
         rows
     }
 
@@ -874,6 +1637,7 @@ impl App {
 
     fn select_nav_index(&mut self, next: usize) {
         if next < self.nav_items.len() && next != self.selected {
+            self.flush_dirty_quietly();
             self.selected = next;
             self.request_scroll = 0;
             self.response_scroll = 0;
@@ -884,51 +1648,19 @@ impl App {
         }
     }
 
-    fn toggle_collection_by_name(&mut self, col: &str) {
-        if !self.filter.trim().is_empty() {
-            return;
-        }
-        if self.collapsed.remove(col) {
-            self.rebuild_nav();
-            if let Some(pos) = self.nav_items.iter().position(
-                |item| matches!(item, NavItem::Request(idx) if self.entries[*idx].collection == col),
-            ) {
-                self.selected = pos;
-                self.header_cursor = 0;
-                self.param_cursor = 0;
-                self.load_environment();
-                self.recompute_prepared();
-            }
-        } else {
-            self.collapsed.insert(col.to_string());
-            self.rebuild_nav();
-            if let Some(pos) = self
-                .nav_items
-                .iter()
-                .position(|item| matches!(item, NavItem::CollapsedCollection(name) if name == col))
-            {
-                self.selected = pos;
-                self.recompute_prepared();
-            }
-        }
-    }
-
     fn click_list_row(&mut self, visual_row: usize) {
         let rows = self.rows();
         let Some(row) = rows.get(visual_row) else {
             return;
         };
-        match row.kind {
-            RowKind::Collection { .. } => {
-                let col = row.label.clone();
-                self.toggle_collection_by_name(&col);
-            }
-            RowKind::Request => {
-                if let Some(nav_idx) = row.nav_index {
-                    self.select_nav_index(nav_idx);
-                }
-            }
-            RowKind::File => {}
+        let Some(nav_idx) = row.nav_index else {
+            return;
+        };
+        match self.nav_items.get(nav_idx).cloned() {
+            Some(NavItem::ParentDir) => self.go_up_dir(),
+            Some(NavItem::Dir(path)) => self.enter_dir(&path),
+            Some(NavItem::Request(_)) => self.select_nav_index(nav_idx),
+            None => {}
         }
     }
 
@@ -939,6 +1671,7 @@ impl App {
         let count = self.nav_items.len() as isize;
         let next = (self.selected as isize + delta).clamp(0, count - 1);
         if next as usize != self.selected {
+            self.flush_dirty_quietly();
             self.selected = next as usize;
             self.request_scroll = 0;
             self.response_scroll = 0;
@@ -949,47 +1682,17 @@ impl App {
         }
     }
 
-    fn collapse_current_collection(&mut self) {
-        if !self.filter.trim().is_empty() {
-            return;
-        }
-        let col = match self.nav_items.get(self.selected) {
-            Some(NavItem::Request(idx)) => self.entries[*idx].collection.clone(),
-            Some(NavItem::CollapsedCollection(_)) | None => return,
-        };
-        self.collapsed.insert(col.clone());
-        self.rebuild_nav();
-        if let Some(pos) = self
-            .nav_items
-            .iter()
-            .position(|item| matches!(item, NavItem::CollapsedCollection(name) if name == &col))
-        {
-            self.selected = pos;
-            self.recompute_prepared();
-        }
-    }
-
-    fn expand_current_collection(&mut self) {
-        let col = match self.nav_items.get(self.selected) {
-            Some(NavItem::CollapsedCollection(name)) => name.clone(),
-            _ => return,
-        };
-        self.collapsed.remove(&col);
-        self.rebuild_nav();
-        if let Some(pos) = self.nav_items.iter().position(
-            |item| matches!(item, NavItem::Request(idx) if self.entries[*idx].collection == col),
-        ) {
-            self.selected = pos;
-            self.load_environment();
-            self.recompute_prepared();
-        }
-    }
-
-    fn toggle_current_collection(&mut self) {
-        match self.nav_items.get(self.selected) {
-            Some(NavItem::CollapsedCollection(_)) => self.expand_current_collection(),
-            Some(NavItem::Request(_)) => self.collapse_current_collection(),
-            None => {}
+    fn activate_selected_list_item(&mut self) -> bool {
+        match self.nav_items.get(self.selected).cloned() {
+            Some(NavItem::ParentDir) => {
+                self.go_up_dir();
+                true
+            }
+            Some(NavItem::Dir(path)) => {
+                self.enter_dir(&path);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1086,6 +1789,7 @@ impl App {
     }
 
     pub fn toggle_sidebar(&mut self) {
+        let prev_focus = self.focus;
         self.sidebar_collapsed = !self.sidebar_collapsed;
         if self.sidebar_collapsed {
             if self.focus == Pane::List {
@@ -1094,6 +1798,9 @@ impl App {
         } else if !self.is_editing() {
             self.focus = Pane::List;
         }
+        if self.focus != prev_focus {
+            self.flush_dirty_quietly();
+        }
     }
 
     pub fn focus(&self) -> Pane {
@@ -1101,31 +1808,47 @@ impl App {
     }
 
     fn next_focus(&mut self) {
+        let prev = self.focus;
         self.focus = match self.focus {
-            Pane::List => Pane::Request,
+            Pane::List => Pane::Url,
+            Pane::Url => Pane::Request,
             Pane::Request => Pane::Response,
             Pane::Response => {
                 if self.sidebar_collapsed {
-                    Pane::Request
+                    Pane::Url
                 } else {
                     Pane::List
                 }
             }
         };
+        if self.focus != prev {
+            self.flush_dirty_quietly();
+            if self.focus == Pane::Url {
+                self.start_url_edit();
+            }
+        }
     }
 
     fn prev_focus(&mut self) {
+        let prev = self.focus;
         self.focus = match self.focus {
             Pane::List => Pane::Response,
-            Pane::Request => {
+            Pane::Url => {
                 if self.sidebar_collapsed {
                     Pane::Response
                 } else {
                     Pane::List
                 }
             }
+            Pane::Request => Pane::Url,
             Pane::Response => Pane::Request,
         };
+        if self.focus != prev {
+            self.flush_dirty_quietly();
+            if self.focus == Pane::Url {
+                self.start_url_edit();
+            }
+        }
     }
 
     pub fn request_scroll(&self) -> u16 {
@@ -1136,12 +1859,31 @@ impl App {
         self.response_scroll
     }
 
+    /// Keep scroll offsets clamped to the last rendered pane bounds so
+    /// scrolling past the bottom never accumulates invisible overshoot.
+    pub fn sync_scroll_bounds(&mut self, request_max: u16, response_max: u16) {
+        self.request_max_scroll = Some(request_max);
+        self.response_max_scroll = Some(response_max);
+        self.request_scroll = self.request_scroll.min(request_max);
+        self.response_scroll = self.response_scroll.min(response_max);
+    }
+
     fn scroll_focused(&mut self, delta: isize) {
         let delta = delta.clamp(i16::MIN as isize, i16::MAX as isize) as i16;
         match self.focus {
-            Pane::Request => self.request_scroll = self.request_scroll.saturating_add_signed(delta),
-            Pane::Response | Pane::List => {
-                self.response_scroll = self.response_scroll.saturating_add_signed(delta)
+            Pane::Request => {
+                let next = self.request_scroll.saturating_add_signed(delta);
+                self.request_scroll = match self.request_max_scroll {
+                    Some(max) => next.min(max),
+                    None => next,
+                };
+            }
+            Pane::Response | Pane::List | Pane::Url => {
+                let next = self.response_scroll.saturating_add_signed(delta);
+                self.response_scroll = match self.response_max_scroll {
+                    Some(max) => next.min(max),
+                    None => next,
+                };
             }
         }
     }
@@ -1184,9 +1926,9 @@ impl App {
             None => METHODS[0],
         };
         self.entries[idx].request.method = next.to_string();
-        self.dirty.insert(idx);
+        self.mark_dirty(idx);
         self.recompute_prepared();
-        self.note(&format!("method: {next} (press Ctrl+S to save)"));
+        self.note(&format!("method: {next}"));
     }
 
     fn cycle_body_lang(&mut self) {
@@ -1207,9 +1949,9 @@ impl App {
             BodyLang::Form => "Form",
             BodyLang::Text => "Text",
         };
-        self.dirty.insert(idx);
+        self.mark_dirty(idx);
         self.recompute_prepared();
-        self.note(&format!("body type: {label} (press Ctrl+S to save)"));
+        self.note(&format!("body type: {label}"));
     }
 
     fn start_url_edit(&mut self) {
@@ -1319,9 +2061,9 @@ impl App {
                 let row = self.header_cursor.min(headers.len() - 1);
                 headers.remove(row);
                 self.header_cursor = row.min(headers.len().saturating_sub(1));
-                self.dirty.insert(idx);
+                self.mark_dirty(idx);
                 self.recompute_prepared();
-                self.note("header removed (press Ctrl+S to save)");
+                self.note("header removed");
             }
             RequestTab::Params => {
                 self.entries[idx].normalize_query_params();
@@ -1332,9 +2074,9 @@ impl App {
                 let row = self.param_cursor.min(params.len() - 1);
                 params.remove(row);
                 self.param_cursor = row.min(params.len().saturating_sub(1));
-                self.dirty.insert(idx);
+                self.mark_dirty(idx);
                 self.recompute_prepared();
-                self.note("param removed (press Ctrl+S to save)");
+                self.note("param removed");
             }
             RequestTab::Body | RequestTab::Resolved => {}
         }
@@ -1394,9 +2136,40 @@ impl App {
             entry.request.body = Some(Body { lang, content });
             entry.body_file = None;
         }
-        self.dirty.insert(idx);
+        self.mark_dirty(idx);
         self.recompute_prepared();
         self.note(note);
+    }
+
+    fn mark_dirty(&mut self, idx: usize) {
+        self.dirty.insert(idx);
+        self.last_edit_at = Some(Instant::now());
+    }
+
+    /// Persist unsaved edits on all dirty requests without overwriting the
+    /// current status note unless an error occurs.
+    pub fn flush_dirty_quietly(&mut self) {
+        if self.dirty.is_empty() {
+            return;
+        }
+        let indices: Vec<usize> = self.dirty.iter().copied().collect();
+        for idx in indices {
+            self.save_entry(idx, true);
+        }
+    }
+
+    /// Automatically persist dirty edits after a short idle period once the
+    /// user is no longer inside an inline editor.
+    pub fn maybe_autosave(&mut self) {
+        if self.dirty.is_empty() || self.is_editing() {
+            return;
+        }
+        if self
+            .last_edit_at
+            .is_some_and(|edited_at| edited_at.elapsed() >= AUTOSAVE_DELAY)
+        {
+            self.flush_dirty_quietly();
+        }
     }
 
     /// Persist unsaved edits on the selected request back to its `.http` file
@@ -1406,9 +2179,17 @@ impl App {
             self.note("no request selected");
             return;
         };
-        let updated = self.entries[idx].request.clone();
-        let collection_name = self.entries[idx].collection.clone();
-        let target = self.entries[idx].workspace_target;
+        self.save_entry(idx, false);
+    }
+
+    fn save_entry(&mut self, idx: usize, quiet: bool) -> bool {
+        let Some(entry) = self.entries.get(idx) else {
+            self.dirty.remove(&idx);
+            return false;
+        };
+        let updated = entry.request.clone();
+        let collection_name = entry.collection.clone();
+        let target = entry.workspace_target;
 
         match (&mut self.source, target) {
             (Source::Workspace(ws), Some(target_idx)) => {
@@ -1418,15 +2199,24 @@ impl App {
                             self.entries[idx].body_file = None;
                         }
                         self.dirty.remove(&idx);
+                        if self.dirty.is_empty() {
+                            self.last_edit_at = None;
+                        }
                         self.recompute_prepared();
-                        let label = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .map(str::to_string)
-                            .unwrap_or_else(|| path.display().to_string());
-                        self.note(&format!("saved to {label}"));
+                        if !quiet {
+                            let label = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| path.display().to_string());
+                            self.note(&format!("saved to {label}"));
+                        }
+                        true
                     }
-                    Err(err) => self.note(&format!("save failed: {err}")),
+                    Err(err) => {
+                        self.note(&format!("save failed: {err}"));
+                        false
+                    }
                 }
             }
             (Source::Store(store), _) => {
@@ -1453,13 +2243,27 @@ impl App {
                 match save_result {
                     Ok(()) => {
                         self.dirty.remove(&idx);
+                        if self.dirty.is_empty() {
+                            self.last_edit_at = None;
+                        }
                         self.recompute_prepared();
-                        self.note(&format!("saved {collection_name}/{}", updated.name));
+                        if !quiet {
+                            self.note(&format!("saved {collection_name}/{}", updated.name));
+                        }
+                        true
                     }
-                    Err(err) => self.note(&format!("save failed: {err}")),
+                    Err(err) => {
+                        self.note(&format!("save failed: {err}"));
+                        false
+                    }
                 }
             }
-            _ => self.note("cannot save: request has no backing file"),
+            _ => {
+                if !quiet {
+                    self.note("cannot save: request has no backing file");
+                }
+                false
+            }
         }
     }
 
@@ -1498,7 +2302,7 @@ impl App {
             .to_string();
         self.request_tab = RequestTab::Body;
         self.last_stored_tab = RequestTab::Body;
-        self.commit_body_text(cleaned, "body updated from editor (press Ctrl+S to save)");
+        self.commit_body_text(cleaned, "body updated from editor");
     }
 
     // ---- running things ----------------------------------------------------
@@ -1522,6 +2326,7 @@ impl App {
             return None;
         }
         self.run_requested = false;
+        self.flush_dirty_quietly();
         let source = self.selected_ref()?;
         let entry = self.selected_entry()?.clone();
         match self.prepare_entry(&entry) {
@@ -1599,6 +2404,7 @@ impl App {
         if modifiers.contains(KeyModifiers::CONTROL) {
             match code {
                 KeyCode::Char('c' | 'C') => {
+                    self.flush_dirty_quietly();
                     self.quit = true;
                     return;
                 }
@@ -1606,8 +2412,27 @@ impl App {
                     self.toggle_sidebar();
                     return;
                 }
+                KeyCode::Enter
+                    if !self.method_picker_open
+                        && !self.env_picker_open
+                        && !self.theme_picker_open
+                        && self.add_dialog.is_none() =>
+                {
+                    if self.commit_active_edit_for_run() {
+                        self.run_requested = true;
+                    }
+                    return;
+                }
                 _ => {}
             }
+        }
+        if self.add_dialog.is_some() {
+            self.handle_add_dialog_key(code, modifiers);
+            return;
+        }
+        if self.method_picker_open {
+            self.handle_method_picker_key(code);
+            return;
         }
         if !matches!(self.edit, EditMode::None) {
             self.handle_edit_key(code, modifiers);
@@ -1615,6 +2440,10 @@ impl App {
         }
         if self.env_picker_open {
             self.handle_env_picker_key(code);
+            return;
+        }
+        if self.theme_picker_open {
+            self.handle_theme_picker_key(code);
             return;
         }
         if self.filtering {
@@ -1626,6 +2455,7 @@ impl App {
         if modifiers.contains(KeyModifiers::CONTROL) {
             match code {
                 KeyCode::Char('s' | 'S') => self.save_selected(),
+                KeyCode::Char('d' | 'D') => self.duplicate_selected_request(),
                 KeyCode::Char('e' | 'E') if self.selected_entry_index().is_some() => {
                     self.editor_requested = true;
                 }
@@ -1635,7 +2465,10 @@ impl App {
         }
 
         match code {
-            KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+            KeyCode::Char('q') | KeyCode::Esc => {
+                self.flush_dirty_quietly();
+                self.quit = true;
+            }
             KeyCode::Tab => self.next_focus(),
             KeyCode::BackTab => self.prev_focus(),
             KeyCode::Char('\\') => self.toggle_sidebar(),
@@ -1651,24 +2484,30 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up if self.focus == Pane::Request => {
                 self.navigate_request_pane(-1)
             }
+            KeyCode::Up | KeyCode::Down if self.focus == Pane::Url => self.open_method_picker(),
             KeyCode::Char('j') | KeyCode::Down => self.scroll_focused(1),
             KeyCode::Char('k') | KeyCode::Up => self.scroll_focused(-1),
             KeyCode::PageDown => self.scroll_focused(10),
             KeyCode::PageUp => self.scroll_focused(-10),
 
-            // Collapse/expand folder collections in List; switch tabs in Request/Response.
+            // Navigate directories in List; switch tabs in Request/Response.
             KeyCode::Char('h') | KeyCode::Left => match self.focus {
-                Pane::List => self.collapse_current_collection(),
+                Pane::List => self.go_up_dir(),
+                Pane::Url => {}
                 Pane::Request => self.set_request_tab(self.request_tab.prev()),
                 Pane::Response => self.toggle_response_tab(),
             },
+            KeyCode::Backspace if self.focus == Pane::List => self.go_up_dir(),
             KeyCode::Char('l') | KeyCode::Right => match self.focus {
-                Pane::List => self.expand_current_collection(),
+                Pane::List => {
+                    self.activate_selected_list_item();
+                }
+                Pane::Url => {}
                 Pane::Request => self.set_request_tab(self.request_tab.next()),
                 Pane::Response => self.toggle_response_tab(),
             },
-            KeyCode::Char(' ') | KeyCode::Char('z') if self.focus == Pane::List => {
-                self.toggle_current_collection()
+            KeyCode::Char(' ') if self.focus == Pane::List => {
+                self.open_add_dialog();
             }
 
             // Direct Postman request tabs (1–4) and [ / ] tab cycling.
@@ -1686,31 +2525,41 @@ impl App {
             KeyCode::Char('u') => self.start_url_edit(),
             KeyCode::Char('a') => self.start_add_for_current_tab(),
             KeyCode::Char('i') => self.start_edit_for_current_tab(),
-            KeyCode::Char('d') | KeyCode::Delete => self.delete_selected_kv(),
+            KeyCode::Char('d') => self.delete_selected_kv(),
+            KeyCode::Delete => {
+                if self.focus == Pane::List {
+                    self.delete_selected_request();
+                } else {
+                    self.delete_selected_kv();
+                }
+            }
             KeyCode::Char('b') => self.start_body_edit(),
             KeyCode::Char('t') => self.cycle_body_lang(),
 
-            // Execute selected request (or expand collapsed collection / edit focused request tab).
+            // Enter opens directory in List, or jumps to URL pane for editing on a request;
+            // Ctrl+Enter sends from any pane.
             KeyCode::Enter => {
-                if self.focus == Pane::List
-                    && matches!(
-                        self.nav_items.get(self.selected),
-                        Some(NavItem::CollapsedCollection(_))
-                    )
-                {
-                    self.expand_current_collection();
+                if self.focus == Pane::List {
+                    if !self.activate_selected_list_item() && self.selected_entry_index().is_some()
+                    {
+                        self.focus = Pane::Url;
+                        self.start_url_edit();
+                    }
+                } else if self.focus == Pane::Url {
+                    self.start_url_edit();
                 } else if self.focus == Pane::Request && self.request_tab != RequestTab::Resolved {
                     self.start_edit_for_current_tab();
-                } else {
-                    self.run_requested = true;
+                } else if self.selected_entry_index().is_some() {
+                    self.set_request_tab(RequestTab::Body);
+                    self.start_body_edit();
                 }
             }
-            KeyCode::Char('r') => self.run_requested = true,
             KeyCode::Char('R') => self.reload(),
 
             // Environments: `e` cycles quickly, `E` opens switcher & variable inspector.
             KeyCode::Char('e') => self.cycle_environment(),
             KeyCode::Char('E') => self.open_env_picker(),
+            KeyCode::Char('T') => self.cycle_theme(),
 
             KeyCode::Char('c') => self.clear_response(),
             KeyCode::Char('M') => {
@@ -1784,6 +2633,43 @@ impl App {
             return;
         }
 
+        // Theme Switcher modal captures mouse input while open.
+        if self.theme_picker_open {
+            let total = Theme::ALL.len();
+            match event.kind {
+                MouseEventKind::ScrollDown => {
+                    self.preview_theme_at((self.theme_picker_cursor + 1) % total);
+                }
+                MouseEventKind::ScrollUp => {
+                    self.preview_theme_at((self.theme_picker_cursor + total - 1) % total);
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(modal) = &hit.theme_modal {
+                        if rect_contains(modal.themes_inner, col, row) {
+                            let idx = (row - modal.themes_inner.y) as usize;
+                            if idx < total {
+                                if idx == self.theme_picker_cursor {
+                                    self.confirm_theme_picker();
+                                } else {
+                                    self.preview_theme_at(idx);
+                                }
+                            }
+                        } else if rect_contains(modal.apply_button, col, row) {
+                            self.confirm_theme_picker();
+                        } else if rect_contains(modal.close_button, col, row)
+                            || !rect_contains(modal.popup, col, row)
+                        {
+                            self.cancel_theme_picker();
+                        }
+                    } else {
+                        self.cancel_theme_picker();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // Scroll wheel scrolls whichever pane is under the cursor without requiring focus.
         match event.kind {
             MouseEventKind::ScrollUp => {
@@ -1804,11 +2690,61 @@ impl App {
             return;
         }
 
+        // Add dialog captures mouse input while open.
+        if self.add_dialog.is_some() {
+            self.handle_add_dialog_mouse(event, hit);
+            return;
+        }
+        // Method Switcher modal captures mouse input while open (even over an active URL editor).
+        if self.method_picker_open {
+            let total = METHODS.len();
+            match event.kind {
+                MouseEventKind::ScrollDown => {
+                    self.method_picker_cursor = (self.method_picker_cursor + 1) % total;
+                }
+                MouseEventKind::ScrollUp => {
+                    self.method_picker_cursor = (self.method_picker_cursor + total - 1) % total;
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(modal) = &hit.method_modal {
+                        if rect_contains(modal.methods_inner, col, row) {
+                            let idx = (row - modal.methods_inner.y) as usize;
+                            if idx < total {
+                                if idx == self.method_picker_cursor {
+                                    self.method_picker_open = false;
+                                    self.set_method(METHODS[idx]);
+                                } else {
+                                    self.method_picker_cursor = idx;
+                                }
+                            }
+                        } else if rect_contains(modal.apply_button, col, row) {
+                            let idx = self.method_picker_cursor;
+                            self.method_picker_open = false;
+                            if let Some(&method) = METHODS.get(idx) {
+                                self.set_method(method);
+                            }
+                        } else if rect_contains(modal.close_button, col, row)
+                            || !rect_contains(modal.popup, col, row)
+                        {
+                            self.method_picker_open = false;
+                        }
+                    } else {
+                        self.method_picker_open = false;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // Clicking inside an active editor repositions the cursor; clicking outside exits cleanly.
         if !matches!(self.edit, EditMode::None) {
             let inside_active_editor = match &mut self.edit {
                 EditMode::Url { value, cursor } => {
-                    if rect_contains(hit.url_area, col, row) {
+                    if rect_contains(hit.method_badge, col, row) {
+                        self.open_method_picker();
+                        true
+                    } else if rect_contains(hit.url_area, col, row) {
                         if hit.url_edit_text.height > 0 && row == hit.url_edit_text.y {
                             let target = col.saturating_sub(hit.url_edit_text.x) as usize;
                             *cursor = target.min(value.chars().count());
@@ -1866,14 +2802,22 @@ impl App {
         }
         self.message = None;
 
-        // 1. Top bar environment badge opens the switcher modal.
+        // 1. Top bar badges: theme switcher modal and environment switcher modal.
+        if rect_contains(hit.theme_badge, col, row) {
+            self.open_theme_picker();
+            return;
+        }
         if rect_contains(hit.env_badge, col, row) {
             self.open_env_picker();
             return;
         }
 
-        // 2. Method / URL bar: Send button, Save button, Method cycle, or inline URL editor.
+        // 2. Method / URL bar: focus Url, Send button, Save button, Method cycle, or inline URL editor.
         if rect_contains(hit.url_area, col, row) {
+            if self.focus != Pane::Url {
+                self.flush_dirty_quietly();
+            }
+            self.focus = Pane::Url;
             if rect_contains(hit.send_button, col, row) {
                 if self.selected_entry_index().is_some() {
                     self.run_requested = true;
@@ -1881,7 +2825,7 @@ impl App {
             } else if rect_contains(hit.save_button, col, row) {
                 self.save_selected();
             } else if rect_contains(hit.method_badge, col, row) {
-                self.cycle_method();
+                self.open_method_picker();
             } else {
                 self.start_url_edit();
                 if self.request_tab != RequestTab::Resolved
@@ -1898,6 +2842,9 @@ impl App {
 
         // 3. Collections sidebar: focus List, toggle folder or select request row.
         if rect_contains(hit.list_area, col, row) {
+            if self.focus != Pane::List {
+                self.flush_dirty_quietly();
+            }
             self.focus = Pane::List;
             if rect_contains(hit.list_inner, col, row) {
                 let visual_row = hit.list_scroll_offset + (row - hit.list_inner.y) as usize;
@@ -1909,6 +2856,9 @@ impl App {
         // 4. Request pane: focus Request, switch tabs, or select/edit rows & empty states.
         if rect_contains(hit.request_area, col, row) {
             let was_focused = self.focus == Pane::Request;
+            if !was_focused {
+                self.flush_dirty_quietly();
+            }
             self.focus = Pane::Request;
             for &(tab_rect, tab) in &hit.request_tabs {
                 if rect_contains(tab_rect, col, row) {
@@ -1966,6 +2916,9 @@ impl App {
 
         // 5. Response pane: focus Response or switch Body/Headers tab.
         if rect_contains(hit.response_area, col, row) {
+            if self.focus != Pane::Response {
+                self.flush_dirty_quietly();
+            }
             self.focus = Pane::Response;
             for &(tab_rect, tab) in &hit.response_tabs {
                 if rect_contains(tab_rect, col, row) {
@@ -1999,12 +2952,60 @@ impl App {
                 RequestTab::Headers | RequestTab::Params => self.navigate_request_pane(dir),
                 RequestTab::Body | RequestTab::Resolved => {
                     let delta = (dir * 3).clamp(i16::MIN as isize, i16::MAX as isize) as i16;
-                    self.request_scroll = self.request_scroll.saturating_add_signed(delta);
+                    let cur = self.request_scroll.min(hit.request_max_scroll);
+                    self.request_scroll = cur
+                        .saturating_add_signed(delta)
+                        .min(hit.request_max_scroll);
                 }
             }
         } else if rect_contains(hit.response_area, col, row) {
             let delta = (dir * 3).clamp(i16::MIN as isize, i16::MAX as isize) as i16;
-            self.response_scroll = self.response_scroll.saturating_add_signed(delta);
+            let cur = self.response_scroll.min(hit.response_max_scroll);
+            self.response_scroll = cur
+                .saturating_add_signed(delta)
+                .min(hit.response_max_scroll);
+        }
+    }
+
+    fn commit_active_edit_for_run(&mut self) -> bool {
+        let mode = std::mem::replace(&mut self.edit, EditMode::None);
+        match mode {
+            EditMode::None => true,
+            EditMode::Url { value, .. } => {
+                let trimmed = value.trim().to_string();
+                if trimmed.is_empty() {
+                    self.note("URL cannot be empty");
+                    self.edit = EditMode::Url { value, cursor: 0 };
+                    return false;
+                }
+                if let Some(idx) = self.selected_entry_index()
+                    && self.entries[idx].request.url != trimmed
+                {
+                    self.entries[idx].request.url = trimmed;
+                    self.mark_dirty(idx);
+                    self.recompute_prepared();
+                }
+                true
+            }
+            EditMode::Kv {
+                target, row, value, ..
+            } => {
+                if !self.commit_kv_edit(target, row, &value) {
+                    let cursor = value.chars().count();
+                    self.edit = EditMode::Kv {
+                        target,
+                        row,
+                        value,
+                        cursor,
+                    };
+                    return false;
+                }
+                true
+            }
+            EditMode::Body { lines, .. } => {
+                self.commit_body_text(lines.join("\n"), "body updated");
+                true
+            }
         }
     }
 
@@ -2016,6 +3017,26 @@ impl App {
                 KeyCode::Esc => {
                     self.note("URL edit cancelled");
                 }
+                KeyCode::Up | KeyCode::Down => {
+                    self.edit = mode;
+                    self.open_method_picker();
+                }
+                KeyCode::Tab | KeyCode::BackTab => {
+                    let trimmed = value.trim().to_string();
+                    if !trimmed.is_empty()
+                        && let Some(idx) = self.selected_entry_index()
+                        && self.entries[idx].request.url != trimmed
+                    {
+                        self.entries[idx].request.url = trimmed;
+                        self.mark_dirty(idx);
+                        self.recompute_prepared();
+                    }
+                    if code == KeyCode::Tab {
+                        self.next_focus();
+                    } else {
+                        self.prev_focus();
+                    }
+                }
                 KeyCode::Enter => {
                     let trimmed = value.trim().to_string();
                     if trimmed.is_empty() {
@@ -2025,9 +3046,9 @@ impl App {
                     }
                     if let Some(idx) = self.selected_entry_index() {
                         self.entries[idx].request.url = trimmed;
-                        self.dirty.insert(idx);
+                        self.mark_dirty(idx);
                         self.recompute_prepared();
-                        self.note("URL updated (press Ctrl+S to save)");
+                        self.note("URL updated");
                     }
                 }
                 _ => {
@@ -2067,7 +3088,7 @@ impl App {
                 match code {
                     KeyCode::Esc => {
                         let content = lines.join("\n");
-                        self.commit_body_text(content, "body updated (press Ctrl+S to save)");
+                        self.commit_body_text(content, "body updated");
                         return;
                     }
                     KeyCode::Enter => {
@@ -2129,10 +3150,15 @@ impl App {
                     }
                     KeyCode::Home => *col = 0,
                     KeyCode::End => *col = lines[*row].chars().count(),
-                    KeyCode::Tab => {
-                        insert_char_at(&mut lines[*row], *col, ' ');
-                        insert_char_at(&mut lines[*row], *col + 1, ' ');
-                        *col += 2;
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        let content = lines.join("\n");
+                        self.commit_body_text(content, "body updated");
+                        if code == KeyCode::Tab {
+                            self.next_focus();
+                        } else {
+                            self.prev_focus();
+                        }
+                        return;
                     }
                     KeyCode::Char(ch) if !modifiers.contains(KeyModifiers::CONTROL) => {
                         insert_char_at(&mut lines[*row], *col, ch);
@@ -2171,9 +3197,9 @@ impl App {
                     headers.push(Header { name, value });
                     self.header_cursor = headers.len() - 1;
                 }
-                self.dirty.insert(idx);
+                self.mark_dirty(idx);
                 self.recompute_prepared();
-                self.note("header updated (press Ctrl+S to save)");
+                self.note("header updated");
                 true
             }
             KvTarget::Param => {
@@ -2201,9 +3227,9 @@ impl App {
                     params.push((k, v));
                     self.param_cursor = params.len() - 1;
                 }
-                self.dirty.insert(idx);
+                self.mark_dirty(idx);
                 self.recompute_prepared();
-                self.note("param updated (press Ctrl+S to save)");
+                self.note("param updated");
                 true
             }
         }
@@ -2237,6 +3263,197 @@ impl App {
         }
     }
 
+    fn handle_theme_picker_key(&mut self, code: KeyCode) {
+        let total = Theme::ALL.len();
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('T') => {
+                self.cancel_theme_picker();
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.preview_theme_at((self.theme_picker_cursor + 1) % total);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.preview_theme_at((self.theme_picker_cursor + total - 1) % total);
+            }
+            KeyCode::Enter => {
+                self.confirm_theme_picker();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_add_dialog_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        let Some(mut step) = self.add_dialog.take() else {
+            return;
+        };
+        match &mut step {
+            AddStep::Choose { options, cursor } => {
+                let total = options.len();
+                match code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        return;
+                    }
+                    KeyCode::Char('j') | KeyCode::Down if total > 0 => {
+                        *cursor = (*cursor + 1) % total;
+                    }
+                    KeyCode::Char('k') | KeyCode::Up if total > 0 => {
+                        *cursor = (*cursor + total - 1) % total;
+                    }
+                    KeyCode::Enter if total > 0 => {
+                        let kind = options[*cursor];
+                        self.add_dialog = Some(AddStep::Input {
+                            kind,
+                            options: options.clone(),
+                            value: String::new(),
+                            cursor: 0,
+                        });
+                        return;
+                    }
+                    _ => {}
+                }
+                self.add_dialog = Some(step);
+            }
+            AddStep::Input {
+                kind,
+                options,
+                value,
+                cursor,
+            } => match code {
+                KeyCode::Esc => {
+                    let prev_cursor = options.iter().position(|k| k == kind).unwrap_or(0);
+                    self.add_dialog = Some(AddStep::Choose {
+                        options: options.clone(),
+                        cursor: prev_cursor,
+                    });
+                }
+                KeyCode::Enter => {
+                    let kind = *kind;
+                    let raw = value.clone();
+                    if !self.execute_add(kind, &raw) {
+                        self.add_dialog = Some(step);
+                    }
+                }
+                _ => {
+                    apply_single_line_key(value, cursor, code, modifiers);
+                    self.add_dialog = Some(step);
+                }
+            },
+        }
+    }
+
+    fn handle_add_dialog_mouse(&mut self, event: MouseEvent, hit: &HitMap) {
+        let col = event.column;
+        let row = event.row;
+        let Some(mut step) = self.add_dialog.take() else {
+            return;
+        };
+        match &mut step {
+            AddStep::Choose { options, cursor } => {
+                let total = options.len();
+                match event.kind {
+                    MouseEventKind::ScrollDown if total > 0 => {
+                        *cursor = (*cursor + 1) % total;
+                    }
+                    MouseEventKind::ScrollUp if total > 0 => {
+                        *cursor = (*cursor + total - 1) % total;
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let Some(modal) = &hit.add_modal {
+                            if rect_contains(modal.options_inner, col, row) {
+                                let idx = (row - modal.options_inner.y) as usize;
+                                if idx < total {
+                                    if idx == *cursor {
+                                        let kind = options[idx];
+                                        self.add_dialog = Some(AddStep::Input {
+                                            kind,
+                                            options: options.clone(),
+                                            value: String::new(),
+                                            cursor: 0,
+                                        });
+                                        return;
+                                    }
+                                    *cursor = idx;
+                                }
+                            } else if rect_contains(modal.confirm_button, col, row) && total > 0 {
+                                let kind = options[*cursor];
+                                self.add_dialog = Some(AddStep::Input {
+                                    kind,
+                                    options: options.clone(),
+                                    value: String::new(),
+                                    cursor: 0,
+                                });
+                                return;
+                            } else if rect_contains(modal.cancel_button, col, row)
+                                || !rect_contains(modal.popup, col, row)
+                            {
+                                return;
+                            }
+                        } else {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+                self.add_dialog = Some(step);
+            }
+            AddStep::Input {
+                kind,
+                options,
+                value,
+                ..
+            } => {
+                if let MouseEventKind::Down(MouseButton::Left) = event.kind {
+                    if let Some(modal) = &hit.add_modal {
+                        if rect_contains(modal.confirm_button, col, row) {
+                            let kind = *kind;
+                            let raw = value.clone();
+                            if !self.execute_add(kind, &raw) {
+                                self.add_dialog = Some(step);
+                            }
+                            return;
+                        } else if rect_contains(modal.cancel_button, col, row) {
+                            let prev_cursor =
+                                options.iter().position(|k| k == kind).unwrap_or(0);
+                            self.add_dialog = Some(AddStep::Choose {
+                                options: options.clone(),
+                                cursor: prev_cursor,
+                            });
+                            return;
+                        } else if !rect_contains(modal.popup, col, row) {
+                            return;
+                        }
+                    } else {
+                        return;
+                    }
+                }
+                self.add_dialog = Some(step);
+            }
+        }
+    }
+
+    fn handle_method_picker_key(&mut self, code: KeyCode) {
+        let total = METHODS.len();
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.method_picker_open = false;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.method_picker_cursor = (self.method_picker_cursor + 1) % total;
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.method_picker_cursor = (self.method_picker_cursor + total - 1) % total;
+            }
+            KeyCode::Enter => {
+                let idx = self.method_picker_cursor;
+                self.method_picker_open = false;
+                if let Some(&method) = METHODS.get(idx) {
+                    self.set_method(method);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn handle_filter_key(&mut self, code: KeyCode) {
         match code {
             KeyCode::Esc => {
@@ -2259,6 +3476,62 @@ impl App {
             }
             _ => {}
         }
+    }
+}
+
+fn unique_copy_name(base: &str, existing: &HashSet<String>) -> String {
+    let candidate = format!("{base} (copy)");
+    if !existing.contains(&candidate) {
+        return candidate;
+    }
+    let mut n = 2usize;
+    loop {
+        let next = format!("{base} (copy {n})");
+        if !existing.contains(&next) {
+            return next;
+        }
+        n += 1;
+    }
+}
+
+fn collect_workspace_dirs(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+    const SKIP: &[&str] = &[
+        ".git",
+        ".hg",
+        ".svn",
+        ".idea",
+        ".vscode",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+    ];
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| !name.starts_with('.') && !SKIP.contains(&name))
+        })
+        .collect();
+    subdirs.sort();
+    for subdir in subdirs {
+        if let Ok(rel) = subdir.strip_prefix(root) {
+            let rel_posix = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            if !rel_posix.is_empty() {
+                out.push(rel_posix);
+            }
+        }
+        collect_workspace_dirs(root, &subdir, out);
     }
 }
 
@@ -2389,10 +3662,11 @@ mod tests {
 
     #[test]
     fn loads_every_request_from_every_collection() {
-        let (app, _dir) = app_with(collections(), vec![]);
+        let (mut app, _dir) = app_with(collections(), vec![]);
         assert_eq!(app.entry_count(), 3);
-        assert_eq!(app.selected_count(), 3);
+        assert_eq!(app.selected_count(), 2); // `demo` and `other` at root
         assert_eq!(app.selected_position(), 0);
+        app.enter_dir("demo");
         assert!(app.selected_ref().unwrap().contains("list users"));
     }
 
@@ -2409,7 +3683,9 @@ mod tests {
     #[test]
     fn arrows_walk_the_list_and_stop_at_the_ends() {
         let (mut app, _dir) = app_with(collections(), vec![]);
-        app_handle(&mut app, KeyCode::Char('j'));
+        app.enter_dir("demo");
+        // Index 0 is `..`, index 1 is `list users`, index 2 is `create user`.
+        assert_eq!(app.selected_position(), 1);
         app_handle(&mut app, KeyCode::Down);
         assert_eq!(app.selected_position(), 2);
         for _ in 0..5 {
@@ -2444,40 +3720,32 @@ mod tests {
         assert_eq!(app.filter(), "");
         app_handle(&mut app, KeyCode::Esc); // leave filter mode
         assert!(!app.is_filtering());
-        assert_eq!(app.selected_count(), 3);
+        assert_eq!(app.selected_count(), 2); // root dirs: demo, other
     }
 
     #[test]
-    fn rows_group_by_collection_and_mark_the_selection() {
-        let (app, _dir) = app_with(collections(), vec![]);
-        let rows = app.rows();
-        let headers: Vec<&Row> = rows.iter().filter(|r| r.header).collect();
-        assert_eq!(headers.len(), 2, "one per collection");
-        assert_eq!(rows.iter().filter(|r| !r.header).count(), 3);
-        assert_eq!(rows.iter().filter(|r| r.selected).count(), 1);
-    }
-
-    #[test]
-    fn collections_can_collapse_and_expand_in_the_sidebar() {
+    fn rows_list_directories_at_root_and_parent_plus_requests_inside_dir() {
         let (mut app, _dir) = app_with(collections(), vec![]);
-        assert_eq!(app.selected_count(), 3);
-        // Collapse `demo` (which has 2 requests).
-        app_handle(&mut app, KeyCode::Char('h'));
-        assert_eq!(app.selected_count(), 2); // collapsed `demo` + `other/health`
-        assert!(app.selected_entry().is_none());
-        assert!(app.rows()[0].selected);
-        assert_eq!(
-            app.rows()[0].kind,
-            RowKind::Collection {
-                collapsed: true,
-                count: 2
-            }
-        );
+        let rows = app.rows();
+        assert_eq!(rows.len(), 2, "two directories at root");
+        assert!(rows.iter().all(|r| r.kind == RowKind::Dir));
+        assert_eq!(rows.iter().filter(|r| r.selected).count(), 1);
 
-        // Expand back with Enter or l.
+        // Enter `demo` directory -> `..` at top + 2 expanded selectable requests.
         app_handle(&mut app, KeyCode::Enter);
-        assert_eq!(app.selected_count(), 3);
+        assert_eq!(app.current_dir(), "demo");
+        let rows = app.rows();
+        assert_eq!(rows[0].kind, RowKind::ParentDir);
+        assert_eq!(rows[0].label, "..");
+        assert_eq!(rows.iter().filter(|r| r.kind == RowKind::Request).count(), 2);
         assert_eq!(app.selected_entry().unwrap().request.name, "list users");
+
+        // Go back up via `..` or `Backspace`/`h`.
+        app_handle(&mut app, KeyCode::Backspace);
+        assert_eq!(app.current_dir(), "");
+        assert!(app.selected_entry().is_none());
+        assert_eq!(app.rows()[0].label, "demo");
+        assert!(app.rows()[0].selected);
     }
 
     #[test]
@@ -2485,6 +3753,8 @@ mod tests {
         let (mut app, _dir) = app_with(collections(), vec![]);
         app_handle(&mut app, KeyCode::Char('j'));
         assert_eq!(app.selected_position(), 1);
+        app_handle(&mut app, KeyCode::Tab);
+        assert_eq!(app.focus(), Pane::Url);
         app_handle(&mut app, KeyCode::Tab);
         assert_eq!(app.focus(), Pane::Request);
         app_handle(&mut app, KeyCode::Char('j'));
@@ -2562,6 +3832,7 @@ mod tests {
 
         let ws = Workspace::load(&root).unwrap();
         let mut app = App::load_workspace(ws, None).unwrap();
+        app.enter_dir("users");
         assert_eq!(app.env_name(), None);
 
         app_handle(&mut app, KeyCode::Char('E'));
@@ -2592,6 +3863,7 @@ mod tests {
     #[test]
     fn the_prepared_view_shows_the_resolved_request_or_why_it_cannot_be_sent() {
         let (mut app, _dir) = app_with(collections(), vec![]);
+        app.enter_dir("demo");
         app_handle(&mut app, KeyCode::Char('p'));
         assert_eq!(app.view(), RequestView::Prepared);
         // {{base_url}} has no value yet, so the prepared view reports the hole
@@ -2607,6 +3879,7 @@ mod tests {
             collections(),
             vec![("dev", &[("base_url", "https://dev.test")])],
         );
+        app.enter_dir("demo");
         app_handle(&mut app, KeyCode::Char('e'));
         app_handle(&mut app, KeyCode::Char('p'));
         let prepared = app.prepared().unwrap().as_ref().unwrap();
@@ -2619,8 +3892,9 @@ mod tests {
             collections(),
             vec![("dev", &[("base_url", "https://dev.test")])],
         );
+        app.enter_dir("demo");
         app_handle(&mut app, KeyCode::Char('e'));
-        app_handle(&mut app, KeyCode::Char('r'));
+        app.handle_key(KeyCode::Enter, KeyModifiers::CONTROL);
         let (prepared, source) = app.take_run_request().expect("a request to send");
         assert_eq!(prepared.url, "https://dev.test/users");
         assert!(source.contains("demo/list users"));
@@ -2628,7 +3902,8 @@ mod tests {
 
         // a request that cannot be resolved reports the reason instead of running
         let (mut app, _dir) = app_with(collections(), vec![]);
-        app_handle(&mut app, KeyCode::Char('r'));
+        app.enter_dir("demo");
+        app.handle_key(KeyCode::Enter, KeyModifiers::CONTROL);
         assert!(app.take_run_request().is_none());
         assert!(app.message().unwrap().contains("base_url"));
     }
@@ -2716,6 +3991,7 @@ DELETE {{host}}/{{api}}/users/9
 
         let ws = Workspace::load(&root).unwrap();
         let mut app = App::load_workspace(ws, Some("dev")).unwrap();
+        app.enter_dir("users");
         assert!(!app.selected_is_dirty());
 
         // 1. Cycle method GET -> POST
@@ -2842,6 +4118,7 @@ DELETE {{host}}/{{api}}/users/9
     #[test]
     fn external_editor_handoff_and_legacy_store_save_work() {
         let (mut app, dir) = app_with(collections(), vec![]);
+        app.enter_dir("demo");
         // Select `create user`
         app_handle(&mut app, KeyCode::Char('j'));
         assert!(app.take_editor_request().is_none());
@@ -2886,5 +4163,154 @@ DELETE {{host}}/{{api}}/users/9
         );
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn autosave_flushes_on_pane_switch_selection_change_and_idle_delay() {
+        let dir = std::env::temp_dir().join(format!("yap-ui-autosave-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(&dir);
+        store.ensure_layout().unwrap();
+        let mut collection = Collection::new("demo");
+        collection
+            .requests
+            .push(RequestDef::new("first", "GET", "https://api.test/one"));
+        collection
+            .requests
+            .push(RequestDef::new("second", "GET", "https://api.test/two"));
+        store.save_collection(&collection).unwrap();
+
+        let mut app = App::load(&store, None).unwrap();
+        app.enter_dir("demo");
+
+        // 1. Cycle method on `first`, then switch panes (`Tab` -> Url -> Request) -> auto-saved!
+        app_handle(&mut app, KeyCode::Char('m'));
+        assert!(app.selected_is_dirty());
+        app_handle(&mut app, KeyCode::Tab);
+        assert_eq!(app.focus(), Pane::Url);
+        assert!(matches!(app.edit_mode(), EditMode::Url { .. }));
+        assert!(!app.selected_is_dirty());
+        let reloaded = store.load_collection("demo").unwrap();
+        assert_eq!(reloaded.requests[0].method, "POST");
+
+        // 2. Typing in URL while focused via Tab edits it, and Tabbing out auto-saves!
+        app_handle(&mut app, KeyCode::Char('1'));
+        app_handle(&mut app, KeyCode::Tab);
+        assert_eq!(app.focus(), Pane::Request);
+        assert!(!app.selected_is_dirty());
+        let reloaded = store.load_collection("demo").unwrap();
+        assert_eq!(reloaded.requests[0].url, "https://api.test/one1");
+
+        // 3. Cycle method on `first` again, BackTab through Url to List and move to `second` -> auto-saved!
+        app_handle(&mut app, KeyCode::Char('m'));
+        assert!(app.selected_is_dirty());
+        app_handle(&mut app, KeyCode::BackTab);
+        assert_eq!(app.focus(), Pane::Url);
+        assert!(!app.selected_is_dirty());
+        app_handle(&mut app, KeyCode::BackTab);
+        assert_eq!(app.focus(), Pane::List);
+        app_handle(&mut app, KeyCode::Char('j'));
+        let reloaded = store.load_collection("demo").unwrap();
+        assert_eq!(reloaded.requests[0].method, "PUT");
+
+        // 3. Edit `second` and simulate idle delay -> `maybe_autosave()` persists it.
+        app_handle(&mut app, KeyCode::Char('m'));
+        assert!(app.selected_is_dirty());
+        app.last_edit_at = Some(Instant::now() - AUTOSAVE_DELAY - Duration::from_millis(10));
+        app.maybe_autosave();
+        assert!(!app.selected_is_dirty());
+        let reloaded = store.load_collection("demo").unwrap();
+        assert_eq!(reloaded.requests[1].method, "POST");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn enter_opens_body_editor_and_ctrl_enter_sends_from_any_pane() {
+        let (mut app, _dir) = app_with(
+            collections(),
+            vec![("dev", &[("base_url", "https://dev.test")])],
+        );
+        app.enter_dir("demo");
+        app_handle(&mut app, KeyCode::Char('e'));
+
+        // Enter on a request in List jumps to URL pane and starts editing (does not send).
+        app_handle(&mut app, KeyCode::Enter);
+        assert_eq!(app.focus(), Pane::Url);
+        assert!(matches!(app.edit_mode(), EditMode::Url { .. }));
+        assert!(app.take_run_request().is_none());
+
+        // Ctrl+Enter commits and sends even while editing URL.
+        app.handle_key(KeyCode::Enter, KeyModifiers::CONTROL);
+        assert!(matches!(app.edit_mode(), EditMode::None));
+        assert!(app.take_run_request().is_some());
+
+        // Ctrl+Enter works from Response pane too.
+        app_handle(&mut app, KeyCode::Tab); // Request
+        app_handle(&mut app, KeyCode::Tab); // Response
+        assert_eq!(app.focus(), Pane::Response);
+        app.handle_key(KeyCode::Enter, KeyModifiers::CONTROL);
+        assert!(app.take_run_request().is_some());
+
+        // Tab in Body edit mode commits body and switches panes.
+        app_handle(&mut app, KeyCode::Char('b'));
+        assert!(matches!(app.edit_mode(), EditMode::Body { .. }));
+        app_handle(&mut app, KeyCode::Tab);
+        assert!(matches!(app.edit_mode(), EditMode::None));
+        assert_eq!(app.focus(), Pane::Response);
+    }
+
+    #[test]
+    fn ctrl_d_duplicates_selected_script_and_ignores_dirs_and_parent() {
+        let root = std::env::temp_dir().join(format!("yap-ui-dup-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("users")).unwrap();
+        fs::write(
+            root.join("users/crud.http"),
+            "### List users\nGET https://api.test/users\nAccept: application/json\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(&root).unwrap();
+        let mut app = App::load_workspace(ws, None).unwrap();
+
+        // At root (folder `users/` selected): Ctrl+D does nothing.
+        app.handle_key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(app.entry_count(), 1);
+
+        // Inside `users/` on `..` (row 0): Ctrl+D does nothing.
+        app.enter_dir("users");
+        app_handle(&mut app, KeyCode::Up);
+        assert!(app.selected_entry().is_none());
+        app.handle_key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(app.entry_count(), 1);
+
+        // On `List users` request: Ctrl+D duplicates it and selects the copy!
+        app_handle(&mut app, KeyCode::Down);
+        assert_eq!(app.selected_entry().unwrap().request.name, "List users");
+        app.handle_key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(app.entry_count(), 2);
+        assert_eq!(
+            app.selected_entry().unwrap().request.name,
+            "List users (copy)"
+        );
+        let content = fs::read_to_string(root.join("users/crud.http")).unwrap();
+        assert!(content.contains("### List users (copy)"), "{content}");
+
+        // Del on `List users (copy)` removes only that script, leaving `List users` intact.
+        app_handle(&mut app, KeyCode::Delete);
+        assert_eq!(app.entry_count(), 1);
+        assert_eq!(app.selected_entry().unwrap().request.name, "List users");
+        let content = fs::read_to_string(root.join("users/crud.http")).unwrap();
+        assert!(!content.contains("List users (copy)"), "{content}");
+        assert!(content.contains("### List users"), "{content}");
+
+        // Del on `..` or on a folder at root does nothing.
+        app_handle(&mut app, KeyCode::Up); // `..`
+        app_handle(&mut app, KeyCode::Delete);
+        assert_eq!(app.entry_count(), 1);
+        app_handle(&mut app, KeyCode::Enter); // back to root (`users/` selected)
+        app_handle(&mut app, KeyCode::Delete);
+        assert_eq!(app.entry_count(), 1);
+
+        fs::remove_dir_all(&root).ok();
     }
 }

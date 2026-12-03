@@ -4,15 +4,21 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use super::app::{
-    App, EditMode, Entry, EnvModalHitMap, HitMap, KvTarget, Pane, RequestTab, ResponseTab, RowKind,
+    AddKind, AddModalHitMap, AddStep, App, EditMode, Entry, EnvModalHitMap, HitMap, KvTarget,
+    METHODS, MethodModalHitMap, Pane, RequestTab, ResponseTab, RowKind, ThemeModalHitMap,
 };
+use super::theme::{Theme, ThemePalette};
 use crate::fmt;
 use crate::model::{Auth, AuthLocation, BodyKind, BodyLang, Environment, ResponseRecord};
 use crate::template::{self, VarStatus};
 
 pub fn draw(frame: &mut Frame, app: &App) -> HitMap {
     let mut hit = HitMap::default();
+    let palette = app.theme().palette();
     let area = frame.area();
+    if palette.base != Style::new() {
+        frame.render_widget(Block::default().style(palette.base), area);
+    }
     let [top_area, body_area, status_area] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
@@ -23,8 +29,9 @@ pub fn draw(frame: &mut Frame, app: &App) -> HitMap {
     let (list_area, right_area) = if app.sidebar_collapsed() {
         (None, body_area)
     } else {
+        let width = sidebar_width(app, body_area.width);
         let [list_area, right_area] =
-            Layout::horizontal([Constraint::Percentage(30), Constraint::Min(30)]).areas(body_area);
+            Layout::horizontal([Constraint::Length(width), Constraint::Min(30)]).areas(body_area);
         (Some(list_area), right_area)
     };
 
@@ -35,17 +42,26 @@ pub fn draw(frame: &mut Frame, app: &App) -> HitMap {
     ])
     .areas(right_area);
 
-    draw_top_bar(frame, app, top_area, &mut hit);
+    draw_top_bar(frame, app, top_area, &mut hit, &palette);
     if let Some(list_area) = list_area {
-        draw_list(frame, app, list_area, &mut hit);
+        draw_list(frame, app, list_area, &mut hit, &palette);
     }
-    draw_url_bar(frame, app, url_area, &mut hit);
-    draw_request(frame, app, request_area, &mut hit);
-    draw_response(frame, app, response_area, &mut hit);
-    draw_status(frame, app, status_area);
+    draw_url_bar(frame, app, url_area, &mut hit, &palette);
+    draw_request(frame, app, request_area, &mut hit, &palette);
+    draw_response(frame, app, response_area, &mut hit, &palette);
+    draw_status(frame, app, status_area, &palette);
 
     if app.env_picker_open() {
-        draw_env_picker(frame, app, area, &mut hit);
+        draw_env_picker(frame, app, area, &mut hit, &palette);
+    }
+    if app.theme_picker_open() {
+        draw_theme_picker(frame, app, area, &mut hit, &palette);
+    }
+    if app.method_picker_open() {
+        draw_method_picker(frame, app, area, &mut hit, &palette);
+    }
+    if app.add_dialog_open() {
+        draw_add_dialog(frame, app, area, &mut hit, &palette);
     }
 
     hit
@@ -55,29 +71,54 @@ fn focused(app: &App, pane: Pane) -> bool {
     app.focus() == pane
 }
 
-fn panel(title: String, is_focused: bool) -> Block<'static> {
+fn sidebar_width(app: &App, total_width: u16) -> u16 {
+    const MIN_SIDEBAR: u16 = 26;
+    const MAX_SIDEBAR: u16 = 46;
+    const MIN_RIGHT_PANE: u16 = 30;
+
+    let max_allowed = total_width
+        .saturating_sub(MIN_RIGHT_PANE)
+        .clamp(MIN_SIDEBAR.min(total_width), MAX_SIDEBAR);
+    let min_allowed = MIN_SIDEBAR.min(max_allowed);
+
+    let max_row_w = app
+        .rows()
+        .iter()
+        .map(|row| match row.kind {
+            RowKind::ParentDir => 4, // " .. "
+            RowKind::Dir => 2 + row.label.chars().count() + 1, // " " + label + "/"
+            RowKind::File => 2 + row.label.chars().count(),
+            RowKind::Request => {
+                // "▸" + 6-char method + " " + label + optional " *" + optional " [js]"
+                8 + row.label.chars().count()
+                    + if row.dirty { 2 } else { 0 }
+                    + if row.has_scripts { 5 } else { 0 }
+            }
+        })
+        .max()
+        .unwrap_or(20);
+
+    // +2 for left/right borders, +1 for breathing room
+    (max_row_w as u16).saturating_add(3).clamp(min_allowed, max_allowed)
+}
+
+fn panel(title: String, is_focused: bool, palette: &ThemePalette) -> Block<'static> {
     let block = Block::bordered().title(format!(" {title} "));
     if is_focused {
-        block.border_style(Style::default().fg(Color::Cyan))
+        block.border_style(palette.panel_focused)
     } else {
-        block.border_style(Style::default().fg(Color::DarkGray))
+        block.border_style(palette.panel_unfocused)
     }
 }
 
-fn method_color(method: &str) -> Color {
-    match method {
-        "GET" => Color::Green,
-        "POST" => Color::Yellow,
-        "PUT" => Color::Blue,
-        "PATCH" => Color::Magenta,
-        "DELETE" => Color::Red,
-        _ => Color::Cyan,
-    }
-}
-
-fn cursor_spans(text: &str, cursor: usize, env: &Environment) -> Vec<Span<'static>> {
-    let base = highlight_template_spans(text, env);
-    let cursor_style = Style::default().fg(Color::Black).bg(Color::Yellow).bold();
+fn cursor_spans(
+    text: &str,
+    cursor: usize,
+    env: &Environment,
+    palette: &ThemePalette,
+) -> Vec<Span<'static>> {
+    let base = highlight_template_spans(text, env, palette);
+    let cursor_style = palette.cursor;
     let mut out = Vec::new();
     let mut pos = 0usize;
     let mut placed = false;
@@ -113,39 +154,45 @@ fn cursor_spans(text: &str, cursor: usize, env: &Environment) -> Vec<Span<'stati
     out
 }
 
-fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
+fn draw_top_bar(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    hit: &mut HitMap,
+    palette: &ThemePalette,
+) {
+    if palette.top_bar != Style::new() {
+        frame.render_widget(Block::default().style(palette.top_bar), area);
+    }
     let (toggle_text, toggle_style) = if app.sidebar_collapsed() {
-        (
-            " [▸ collections] ",
-            Style::default().fg(Color::Black).bg(Color::Cyan).bold(),
-        )
+        (" [▸ collections] ", palette.sidebar_toggle_collapsed)
     } else {
-        (" [◂] ", Style::default().fg(Color::Cyan).bold())
+        (" [◂] ", palette.sidebar_toggle_expanded)
     };
     let toggle_w = toggle_text.chars().count() as u16;
 
     let mode_tag = if app.is_workspace() { ".http" } else { "store" };
     let title_text = format!(" yap ({mode_tag}) · {}", app.source_label());
 
+    let theme_text = format!(" [ Theme: {} ] ", app.theme().name());
     let (env_text, env_style) = match app.env_name() {
         Some(name) => (
             format!(" [ Env: {name} ({} vars) ] ", app.variable_count()),
-            Style::default().fg(Color::Black).bg(Color::Green).bold(),
+            palette.env_badge_active,
         ),
-        None => (
-            " [ Env: none ] ".to_string(),
-            Style::default().fg(Color::DarkGray),
-        ),
+        None => (" [ Env: none ] ".to_string(), palette.env_badge_none),
     };
 
-    let [toggle_area, title_area, right_area] = Layout::horizontal([
+    let [toggle_area, title_area, theme_area, right_area] = Layout::horizontal([
         Constraint::Length(toggle_w),
         Constraint::Min(10),
+        Constraint::Length(theme_text.chars().count() as u16),
         Constraint::Length(env_text.chars().count() as u16),
     ])
     .areas(area);
 
     hit.sidebar_toggle = toggle_area;
+    hit.theme_badge = theme_area;
     hit.env_badge = right_area;
 
     frame.render_widget(
@@ -153,11 +200,12 @@ fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
         toggle_area,
     );
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            title_text,
-            Style::default().fg(Color::White).bold(),
-        ))),
+        Paragraph::new(Line::from(Span::styled(title_text, palette.top_bar_title))),
         title_area,
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(theme_text, palette.theme_badge))),
+        theme_area,
     );
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(env_text, env_style))),
@@ -165,37 +213,43 @@ fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
     );
 }
 
-fn draw_list(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
+fn draw_list(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    hit: &mut HitMap,
+    palette: &ThemePalette,
+) {
     let rows = app.rows();
     let inner_height = area.height.saturating_sub(2) as usize;
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     for row in &rows {
         match row.kind {
-            RowKind::Collection { collapsed, count } => {
-                let arrow = if collapsed { "▸" } else { "▾" };
-                let suffix = if collapsed {
-                    format!(" ({count})")
-                } else {
-                    String::new()
-                };
-                let label = format!(" {arrow} {}/{suffix}", row.label);
+            RowKind::ParentDir => {
+                let marker = if row.selected { "▸" } else { " " };
                 let style = if row.selected {
-                    Style::default().bg(Color::DarkGray).fg(Color::White).bold()
+                    palette.collection_header_selected
                 } else {
-                    Style::default().fg(Color::Cyan).bold()
+                    palette.collection_header
                 };
-                lines.push(Line::from(label).style(style));
+                lines.push(Line::from(format!("{marker}..")).style(style));
+            }
+            RowKind::Dir => {
+                let marker = if row.selected { "▸" } else { " " };
+                let style = if row.selected {
+                    palette.collection_header_selected
+                } else {
+                    palette.collection_header
+                };
+                lines.push(Line::from(format!("{marker}{}/", row.label)).style(style));
             }
             RowKind::File => {
-                lines.push(
-                    Line::from(format!("   {}", row.label))
-                        .style(Style::default().fg(Color::DarkGray).italic()),
-                );
+                lines.push(Line::from(format!(" {}", row.label)).style(palette.file_divider));
             }
             RowKind::Request => {
                 let name_style = if row.selected {
-                    Style::default().bg(Color::DarkGray).fg(Color::White).bold()
+                    palette.row_selected
                 } else {
                     Style::default()
                 };
@@ -203,18 +257,15 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
                 let mut spans = vec![
                     Span::styled(
                         format!("{marker}{:>6} ", row.method),
-                        Style::default().fg(method_color(&row.method)).bold(),
+                        Style::default().fg(palette.method_color(&row.method)).bold(),
                     ),
                     Span::styled(row.label.clone(), name_style),
                 ];
                 if row.dirty {
-                    spans.push(Span::styled(
-                        " *",
-                        Style::default().fg(Color::Yellow).bold(),
-                    ));
+                    spans.push(Span::styled(" *", palette.dirty_marker));
                 }
                 if row.has_scripts {
-                    spans.push(Span::styled(" [js]", Style::default().fg(Color::DarkGray)));
+                    spans.push(Span::styled(" [js]", palette.muted));
                 }
                 lines.push(Line::from(spans));
             }
@@ -226,10 +277,12 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
 
     let title = format!(
         "collections{}{}",
-        if app.filter().is_empty() {
-            String::new()
-        } else {
+        if !app.filter().is_empty() {
             format!(" · /{}", app.filter())
+        } else if !app.current_dir().is_empty() {
+            format!(" · {}/", app.current_dir())
+        } else {
+            String::new()
         },
         if app.entry_count() == 0 {
             " (none yet)"
@@ -238,7 +291,7 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
         }
     );
 
-    let block = panel(title, focused(app, Pane::List));
+    let block = panel(title, focused(app, Pane::List), palette);
     hit.list_area = area;
     hit.list_inner = block.inner(area);
     hit.list_scroll_offset = offset as usize;
@@ -247,15 +300,21 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
     frame.render_widget(paragraph, area);
 }
 
-fn draw_url_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
+fn draw_url_bar(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    hit: &mut HitMap,
+    palette: &ThemePalette,
+) {
     hit.url_area = area;
 
     let Some(entry) = app.selected_entry() else {
-        let block = panel("request".to_string(), false);
+        let block = panel("request".to_string(), focused(app, Pane::Url), palette);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 "no request selected — press / to filter, or create one with `yap new`",
-                Style::default().fg(Color::DarkGray),
+                palette.muted,
             )))
             .block(block),
             area,
@@ -279,17 +338,24 @@ fn draw_url_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
                 method_badge_text.clone(),
                 Style::default()
                     .fg(Color::Black)
-                    .bg(method_color(&entry.request.method))
+                    .bg(palette.method_color(&entry.request.method))
                     .bold(),
             ),
             Span::raw(" "),
         ];
-        spans.extend(cursor_spans(value, *cursor, env));
+        spans.extend(cursor_spans(value, *cursor, env, palette));
         let block = Block::bordered()
             .title(format!(" {title} "))
-            .border_style(Style::default().fg(Color::Yellow));
+            .border_style(palette.panel_editing);
         let inner = block.inner(area);
-        let prefix_w = (method_badge_text.chars().count() as u16).saturating_add(1);
+        let badge_w = (method_badge_text.chars().count() as u16).min(inner.width);
+        hit.method_badge = Rect {
+            x: inner.x,
+            y: inner.y,
+            width: badge_w,
+            height: inner.height.min(1),
+        };
+        let prefix_w = badge_w.saturating_add(1);
         hit.url_edit_text = Rect {
             x: inner.x.saturating_add(prefix_w),
             y: inner.y,
@@ -306,51 +372,21 @@ fn draw_url_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
         format!("{breadcrumb}{dirty_mark}")
     };
 
-    let (method, url_display, resolved_err) = match app.request_tab() {
-        RequestTab::Resolved => match app.prepared() {
-            Some(Ok(prepared)) => (
-                prepared.method.as_str().to_string(),
-                prepared.url.clone(),
-                None,
-            ),
-            Some(Err(err)) => (
-                entry.request.method.clone(),
-                entry.request.url.clone(),
-                Some(err.as_str()),
-            ),
-            None => (
-                entry.request.method.clone(),
-                entry.request.url.clone(),
-                None,
-            ),
-        },
-        _ => (
-            entry.request.method.clone(),
-            entry.request.url.clone(),
-            None,
-        ),
-    };
-
+    let method = entry.request.method.as_str();
     let method_badge_text = format!(" {method} ");
     let mut spans = vec![
         Span::styled(
             method_badge_text.clone(),
             Style::default()
                 .fg(Color::Black)
-                .bg(method_color(&method))
+                .bg(palette.method_color(method))
                 .bold(),
         ),
         Span::raw(" "),
     ];
-    spans.extend(highlight_template_spans(&url_display, env));
-    if resolved_err.is_some() {
-        spans.push(Span::styled(
-            "  [unresolved]",
-            Style::default().fg(Color::Red).bold(),
-        ));
-    }
+    spans.extend(highlight_template_spans(&entry.request.url, env, palette));
 
-    let block = panel(title, false);
+    let block = panel(title, focused(app, Pane::Url), palette);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -376,9 +412,9 @@ fn draw_url_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
     };
     let send_width = send_label.chars().count() as u16;
     let send_style = if app.pending() {
-        Style::default().fg(Color::Black).bg(Color::Yellow).bold()
+        palette.send_pending
     } else {
-        Style::default().fg(Color::Black).bg(Color::Cyan).bold()
+        palette.send_idle
     };
 
     let save_label = " Save ";
@@ -396,10 +432,7 @@ fn draw_url_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
         hit.send_button = send_inner;
         frame.render_widget(Paragraph::new(Line::from(spans)), url_inner);
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                save_label,
-                Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
-            ))),
+            Paragraph::new(Line::from(Span::styled(save_label, palette.save_button))),
             save_inner,
         );
         frame.render_widget(
@@ -420,14 +453,19 @@ fn draw_url_bar(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
     }
 }
 
-fn highlight_template_spans(text: &str, env: &Environment) -> Vec<Span<'static>> {
-    highlight_template_spans_with_base(text, env, Style::default())
+fn highlight_template_spans(
+    text: &str,
+    env: &Environment,
+    palette: &ThemePalette,
+) -> Vec<Span<'static>> {
+    highlight_template_spans_with_base(text, env, Style::default(), palette)
 }
 
 fn highlight_template_spans_with_base(
     text: &str,
     env: &Environment,
     base_style: Style,
+    palette: &ThemePalette,
 ) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut rest = text;
@@ -440,10 +478,8 @@ fn highlight_template_spans_with_base(
             let raw = &after[..end];
             let token = format!("{{{{{raw}}}}}");
             let style = match template::classify(raw, env) {
-                VarStatus::Valid => Style::default().fg(Color::Yellow).bold(),
-                VarStatus::Unresolved | VarStatus::Invalid => {
-                    Style::default().fg(Color::White).bg(Color::Red).bold()
-                }
+                VarStatus::Valid => palette.var_valid,
+                VarStatus::Unresolved | VarStatus::Invalid => palette.var_invalid,
             };
             spans.push(Span::styled(token, style));
             rest = &after[end + 2..];
@@ -458,11 +494,17 @@ fn highlight_template_spans_with_base(
     spans
 }
 
-fn draw_request(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
+fn draw_request(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    hit: &mut HitMap,
+    palette: &ThemePalette,
+) {
     hit.request_area = area;
 
     let Some(entry) = app.selected_entry() else {
-        let block = panel("details".to_string(), focused(app, Pane::Request));
+        let block = panel("details".to_string(), focused(app, Pane::Request), palette);
         frame.render_widget(Paragraph::new("").block(block), area);
         return;
     };
@@ -494,21 +536,18 @@ fn draw_request(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
         (RequestTab::Resolved, "4 Resolved".to_string()),
     ];
 
-    let mut title_spans: Vec<Span<'static>> = Vec::new();
-    let mut tab_x = area.x.saturating_add(1);
+    let mut title_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    let mut tab_x = area.x.saturating_add(2);
     let max_x = area.x.saturating_add(area.width.saturating_sub(1));
     for (idx, (tab, label)) in tab_labels.into_iter().enumerate() {
         if idx > 0 {
-            title_spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+            title_spans.push(Span::styled(" │ ", palette.muted));
             tab_x = tab_x.saturating_add(3);
         }
         let (text, style) = if tab == app.request_tab() {
-            (
-                format!(" {label} "),
-                Style::default().fg(Color::Black).bg(Color::Cyan).bold(),
-            )
+            (format!(" {label} "), palette.tab_active)
         } else {
-            (label, Style::default().fg(Color::Gray))
+            (label, palette.tab_inactive)
         };
         let width = text.chars().count() as u16;
         if tab_x < max_x {
@@ -526,14 +565,15 @@ fn draw_request(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
         tab_x = tab_x.saturating_add(width);
         title_spans.push(Span::styled(text, style));
     }
+    title_spans.push(Span::raw(" "));
 
     let editing_in_request = matches!(app.edit_mode(), EditMode::Kv { .. } | EditMode::Body { .. });
     let border_style = if editing_in_request {
-        Style::default().fg(Color::Yellow)
+        palette.panel_editing
     } else if focused(app, Pane::Request) {
-        Style::default().fg(Color::Cyan)
+        palette.panel_focused
     } else {
-        Style::default().fg(Color::DarkGray)
+        palette.panel_unfocused
     };
     let block = Block::bordered()
         .title(Line::from(title_spans))
@@ -557,16 +597,16 @@ fn draw_request(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
             .map(|(i, text)| {
                 let mut spans = vec![Span::styled(
                     format!("{:>3} │ ", i + 1),
-                    Style::default().fg(if i == *row {
-                        Color::Yellow
+                    if i == *row {
+                        palette.line_num_active
                     } else {
-                        Color::DarkGray
-                    }),
+                        palette.line_num_inactive
+                    },
                 )];
                 if i == *row {
-                    spans.extend(cursor_spans(text, *col, env));
+                    spans.extend(cursor_spans(text, *col, env, palette));
                 } else {
-                    spans.extend(highlight_template_spans(text, env));
+                    spans.extend(highlight_template_spans(text, env, palette));
                 }
                 Line::from(spans)
             })
@@ -577,17 +617,14 @@ fn draw_request(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
         );
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(
-                    " EDIT BODY ",
-                    Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
-                ),
+                Span::styled(" EDIT BODY ", palette.edit_badge),
                 Span::raw(" "),
-                Span::styled("Esc", Style::default().fg(Color::Cyan)),
+                Span::styled("Esc", palette.key_hint),
                 Span::raw(" apply  "),
-                Span::styled("Ctrl+S", Style::default().fg(Color::Cyan)),
+                Span::styled("Ctrl+S", palette.key_hint),
                 Span::raw(" apply & save  "),
-                Span::styled("Tab", Style::default().fg(Color::Cyan)),
-                Span::raw(" indent"),
+                Span::styled("Tab", palette.key_hint),
+                Span::raw(" next pane"),
             ])),
             hint_area,
         );
@@ -609,29 +646,30 @@ fn draw_request(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
             let cursor = req_focused
                 .then_some(app.header_cursor())
                 .filter(|_| !entry.request.headers.is_empty());
-            (render_request_headers(entry, cursor, env), cursor)
+            (render_request_headers(entry, cursor, env, palette), cursor)
         }
         RequestTab::Params => {
             let has_params = !entry.all_query_params().is_empty();
             let cursor = req_focused
                 .then_some(app.param_cursor())
                 .filter(|_| has_params);
-            (render_request_params(entry, cursor, env), cursor)
+            (render_request_params(entry, cursor, env, palette), cursor)
         }
-        RequestTab::Body => (render_request_body(entry, env), None),
-        RequestTab::Resolved => (render_request_resolved(app), None),
+        RequestTab::Body => (render_request_body(entry, env, palette), None),
+        RequestTab::Resolved => (render_request_resolved(app, palette), None),
     };
 
     let content_height = content_area.height as usize;
+    let total_lines = wrapped_line_count(&lines, content_area.width);
+    let max_scroll = total_lines.saturating_sub(content_height) as u16;
     let scroll = match auto_scroll_row {
         Some(row) => row.saturating_sub(content_height.saturating_sub(1)) as u16,
-        None => app
-            .request_scroll()
-            .min(lines.len().saturating_sub(content_height) as u16),
+        None => app.request_scroll().min(max_scroll),
     };
 
     hit.request_inner = content_area;
     hit.request_scroll_offset = scroll as usize;
+    hit.request_max_scroll = max_scroll;
 
     frame.render_widget(
         Paragraph::new(lines)
@@ -664,13 +702,10 @@ fn draw_request(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
             height: prompt_area.height.min(1),
         };
         let mut spans = vec![
-            Span::styled(
-                label,
-                Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
-            ),
+            Span::styled(label, palette.edit_badge),
             Span::raw(" "),
         ];
-        spans.extend(cursor_spans(value, *cursor, env));
+        spans.extend(cursor_spans(value, *cursor, env, palette));
         frame.render_widget(Paragraph::new(Line::from(spans)), prompt_area);
     }
 }
@@ -680,9 +715,10 @@ fn render_kv_rows(
     empty_msg: &str,
     selected_row: Option<usize>,
     env: Option<&Environment>,
+    palette: &ThemePalette,
 ) -> Vec<Line<'static>> {
     if pairs.is_empty() {
-        return vec![Line::from(empty_msg.to_string()).style(Style::default().fg(Color::DarkGray))];
+        return vec![Line::from(empty_msg.to_string()).style(palette.muted)];
     }
     let key_width = pairs
         .iter()
@@ -699,32 +735,33 @@ fn render_kv_rows(
             let marker = if is_selected { "▸ " } else { "  " };
             let mut spans = vec![Span::styled(
                 marker,
-                Style::default().fg(if is_selected {
-                    Color::Yellow
+                if is_selected {
+                    palette.kv_marker_selected
                 } else {
-                    Color::DarkGray
-                }),
+                    palette.kv_marker_unselected
+                },
             )];
             let padded_key = format!("{:<width$}", k, width = key_width);
-            let key_style = Style::default().fg(Color::Cyan);
+            let key_style = palette.kv_key;
             if let Some(env) = env {
                 spans.extend(highlight_template_spans_with_base(
                     &padded_key,
                     env,
                     key_style,
+                    palette,
                 ));
             } else {
                 spans.push(Span::styled(padded_key, key_style));
             }
-            spans.push(Span::styled(" : ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(" : ", palette.muted));
             if let Some(env) = env {
-                spans.extend(highlight_template_spans(v, env));
+                spans.extend(highlight_template_spans(v, env, palette));
             } else {
                 spans.push(Span::raw(v.clone()));
             }
             let line = Line::from(spans);
             if is_selected {
-                line.style(Style::default().bg(Color::DarkGray))
+                line.style(palette.kv_selected_bg)
             } else {
                 line
             }
@@ -736,6 +773,7 @@ fn render_request_headers(
     entry: &Entry,
     selected_row: Option<usize>,
     env: &Environment,
+    palette: &ThemePalette,
 ) -> Vec<Line<'static>> {
     let mut pairs: Vec<(String, String)> = entry
         .request
@@ -770,6 +808,7 @@ fn render_request_headers(
         "(no headers — click or press a to add)",
         selected_row,
         Some(env),
+        palette,
     )
 }
 
@@ -777,6 +816,7 @@ fn render_request_params(
     entry: &Entry,
     selected_row: Option<usize>,
     env: &Environment,
+    palette: &ThemePalette,
 ) -> Vec<Line<'static>> {
     let pairs = entry.all_query_params();
     render_kv_rows(
@@ -784,16 +824,21 @@ fn render_request_params(
         "(no query parameters — click or press a to add)",
         selected_row,
         Some(env),
+        palette,
     )
 }
 
-fn render_request_body(entry: &Entry, env: &Environment) -> Vec<Line<'static>> {
+fn render_request_body(
+    entry: &Entry,
+    env: &Environment,
+    palette: &ThemePalette,
+) -> Vec<Line<'static>> {
     if let Some(bf) = &entry.body_file {
         let prefix = if bf.resolve_variables { "<@" } else { "<" };
         let mut lines = vec![Line::from(vec![
             Span::styled(
                 format!("{prefix} {} ", bf.path.display()),
-                Style::default().fg(Color::Cyan).bold(),
+                palette.kv_key.bold(),
             ),
             Span::styled(
                 if bf.resolve_variables {
@@ -801,7 +846,7 @@ fn render_request_body(entry: &Entry, env: &Environment) -> Vec<Line<'static>> {
                 } else {
                     "(external file, raw)"
                 },
-                Style::default().fg(Color::DarkGray),
+                palette.muted,
             ),
         ])];
         lines.push(Line::from(""));
@@ -809,14 +854,14 @@ fn render_request_body(entry: &Entry, env: &Environment) -> Vec<Line<'static>> {
             Some(Ok(content)) => {
                 for line in content.lines().take(200) {
                     if bf.resolve_variables {
-                        lines.push(Line::from(highlight_template_spans(line, env)));
+                        lines.push(Line::from(highlight_template_spans(line, env, palette)));
                     } else {
                         lines.push(Line::from(line.to_string()));
                     }
                 }
             }
             Some(Err(err)) => {
-                lines.push(Line::from(err).style(Style::default().fg(Color::Red)));
+                lines.push(Line::from(err).style(palette.error));
             }
             None => {}
         }
@@ -826,7 +871,7 @@ fn render_request_body(entry: &Entry, env: &Environment) -> Vec<Line<'static>> {
     let Some(body) = &entry.request.body else {
         return vec![
             Line::from("(no request body — click or press b to edit inline, Ctrl+E for $EDITOR)")
-                .style(Style::default().fg(Color::DarkGray)),
+                .style(palette.muted),
         ];
     };
 
@@ -841,17 +886,17 @@ fn render_request_body(entry: &Entry, env: &Environment) -> Vec<Line<'static>> {
 
     formatted
         .lines()
-        .map(|line| Line::from(highlight_template_spans(line, env)))
+        .map(|line| Line::from(highlight_template_spans(line, env, palette)))
         .collect()
 }
 
-fn render_request_resolved(app: &App) -> Vec<Line<'static>> {
+fn render_request_resolved(app: &App, palette: &ThemePalette) -> Vec<Line<'static>> {
     match app.prepared() {
         Some(Err(error)) => vec![
-            Line::from(format!("cannot resolve: {error}")).style(Style::default().fg(Color::Red)),
+            Line::from(format!("cannot resolve: {error}")).style(palette.error),
             Line::from(""),
             Line::from("press e to cycle environments or E to open the environment switcher")
-                .style(Style::default().fg(Color::DarkGray)),
+                .style(palette.muted),
         ],
         Some(Ok(prepared)) => {
             let mut lines: Vec<Line<'static>> = Vec::new();
@@ -859,7 +904,7 @@ fn render_request_resolved(app: &App) -> Vec<Line<'static>> {
                 Span::styled(
                     format!("{} ", prepared.method),
                     Style::default()
-                        .fg(method_color(prepared.method.as_str()))
+                        .fg(palette.method_color(prepared.method.as_str()))
                         .bold(),
                 ),
                 Span::raw(prepared.url.clone()),
@@ -868,34 +913,37 @@ fn render_request_resolved(app: &App) -> Vec<Line<'static>> {
             if !prepared.headers.is_empty() {
                 for header in &prepared.headers {
                     lines.push(Line::from(vec![
-                        Span::styled(
-                            format!("{}: ", header.name),
-                            Style::default().fg(Color::Cyan),
-                        ),
+                        Span::styled(format!("{}: ", header.name), palette.kv_key),
                         Span::raw(fmt::truncate(&header.value, 120)),
                     ]));
                 }
             }
             if let Some(body) = &prepared.body {
                 lines.push(Line::from(""));
-                lines.push(Line::from("--- body ---").style(Style::default().fg(Color::DarkGray)));
+                lines.push(Line::from("--- body ---").style(palette.muted));
                 for line in body.lines().take(200) {
                     lines.push(Line::from(line.to_string()));
                 }
             }
             lines
         }
-        None => vec![Line::from("(nothing selected)").style(Style::default().fg(Color::DarkGray))],
+        None => vec![Line::from("(nothing selected)").style(palette.muted)],
     }
 }
 
-fn draw_response(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
+fn draw_response(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    hit: &mut HitMap,
+    palette: &ThemePalette,
+) {
     hit.response_area = area;
 
     let border_style = if focused(app, Pane::Response) {
-        Style::default().fg(Color::Cyan)
+        palette.panel_focused
     } else {
-        Style::default().fg(Color::DarkGray)
+        palette.panel_unfocused
     };
 
     if app.pending() {
@@ -915,11 +963,11 @@ fn draw_response(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
             .border_style(border_style);
         let hint = match app.message() {
             Some(message) => message.to_string(),
-            None => "press r or Enter to send the selected request".to_string(),
+            None => "press Ctrl+Enter to send the selected request".to_string(),
         };
         frame.render_widget(
             Paragraph::new(hint)
-                .style(Style::default().fg(Color::DarkGray))
+                .style(palette.muted)
                 .wrap(Wrap { trim: false })
                 .block(block),
             area,
@@ -975,22 +1023,22 @@ fn draw_response(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
     }
 
     let body_tab_style = if app.response_tab() == ResponseTab::Body {
-        Style::default().fg(Color::Black).bg(Color::Cyan).bold()
+        palette.tab_active
     } else {
-        Style::default().fg(Color::Gray)
+        palette.tab_inactive
     };
     let hdr_tab_style = if app.response_tab() == ResponseTab::Headers {
-        Style::default().fg(Color::Black).bg(Color::Cyan).bold()
+        palette.tab_active
     } else {
-        Style::default().fg(Color::Gray)
+        palette.tab_inactive
     };
 
     let title_spans = vec![
         Span::raw(prefix_text),
-        Span::styled(status_text, status_style(record.status)),
-        Span::styled(meta_text, Style::default().fg(Color::DarkGray)),
+        Span::styled(status_text, palette.status_style(record.status)),
+        Span::styled(meta_text, palette.muted),
         Span::styled(body_tab_text, body_tab_style),
-        Span::styled(sep_text, Style::default().fg(Color::DarkGray)),
+        Span::styled(sep_text, palette.muted),
         Span::styled(hdr_tab_text, hdr_tab_style),
         Span::raw(" "),
     ];
@@ -1002,8 +1050,7 @@ fn draw_response(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     if record.final_url != record.url {
         lines.push(
-            Line::from(format!("→ redirected to {}", record.final_url))
-                .style(Style::default().fg(Color::DarkGray)),
+            Line::from(format!("→ redirected to {}", record.final_url)).style(palette.muted),
         );
         lines.push(Line::from(""));
     }
@@ -1011,7 +1058,7 @@ fn draw_response(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
     match app.response_tab() {
         ResponseTab::Body => match record.body_kind {
             BodyKind::Empty => {
-                lines.push(Line::from("(empty body)").style(Style::default().fg(Color::DarkGray)));
+                lines.push(Line::from("(empty body)").style(palette.muted));
             }
             BodyKind::Binary => {
                 lines.push(
@@ -1019,7 +1066,7 @@ fn draw_response(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
                         "(binary body: {}, not shown — use `yap run … --out`)",
                         fmt::human_size(record.size_bytes)
                     ))
-                    .style(Style::default().fg(Color::DarkGray)),
+                    .style(palette.muted),
                 );
             }
             BodyKind::Text => {
@@ -1033,14 +1080,17 @@ fn draw_response(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
                 "(no response headers)",
                 None,
                 None,
+                palette,
             ));
         }
     }
 
     let inner_height = area.height.saturating_sub(2) as usize;
-    let scroll = app
-        .scroll()
-        .min((lines.len().saturating_sub(inner_height)) as u16);
+    let inner_width = area.width.saturating_sub(2);
+    let total_lines = wrapped_line_count(&lines, inner_width);
+    let max_scroll = total_lines.saturating_sub(inner_height) as u16;
+    let scroll = app.scroll().min(max_scroll);
+    hit.response_max_scroll = max_scroll;
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
@@ -1050,7 +1100,21 @@ fn draw_response(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
     );
 }
 
-fn draw_env_picker(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
+fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
+    let w = width.max(1) as usize;
+    lines
+        .iter()
+        .map(|line| line.width().max(1).div_ceil(w))
+        .sum()
+}
+
+fn draw_env_picker(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    hit: &mut HitMap,
+    palette: &ThemePalette,
+) {
     let modal_width = (area.width * 72 / 100).clamp(44, area.width.saturating_sub(2));
     let modal_height = (area.height * 65 / 100).clamp(10, area.height.saturating_sub(2));
     let popup = Rect {
@@ -1061,10 +1125,13 @@ fn draw_env_picker(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
     };
 
     frame.render_widget(Clear, popup);
+    if palette.base != Style::new() {
+        frame.render_widget(Block::default().style(palette.base), popup);
+    }
 
     let outer = Block::bordered()
         .title(" switch environment ")
-        .border_style(Style::default().fg(Color::Cyan));
+        .border_style(palette.panel_focused);
     let inner = outer.inner(popup);
     frame.render_widget(outer, popup);
 
@@ -1092,9 +1159,9 @@ fn draw_env_picker(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
         let prefix = if is_cursor { "▸ " } else { "  " };
         let dot = if is_active { " ●" } else { "" };
         let style = if is_cursor {
-            Style::default().bg(Color::DarkGray).fg(Color::White).bold()
+            palette.row_selected
         } else if is_active {
-            Style::default().fg(Color::Green).bold()
+            palette.env_active
         } else {
             Style::default()
         };
@@ -1103,7 +1170,7 @@ fn draw_env_picker(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
 
     let envs_block = Block::bordered()
         .title(" environments ")
-        .border_style(Style::default().fg(Color::DarkGray));
+        .border_style(palette.panel_unfocused);
     let envs_inner = envs_block.inner(envs_area);
 
     frame.render_widget(Paragraph::new(env_lines).block(envs_block), envs_area);
@@ -1112,13 +1179,11 @@ fn draw_env_picker(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
     let preview = app.env_picker_preview();
     let var_lines: Vec<Line<'static>> = if app.env_picker_cursor() == 0 {
         vec![
-            Line::from("no environment variables selected")
-                .style(Style::default().fg(Color::DarkGray)),
-            Line::from("(file-level @var declarations still resolve)")
-                .style(Style::default().fg(Color::DarkGray)),
+            Line::from("no environment variables selected").style(palette.muted),
+            Line::from("(file-level @var declarations still resolve)").style(palette.muted),
         ]
     } else if preview.is_empty() {
-        vec![Line::from("(no variables)").style(Style::default().fg(Color::DarkGray))]
+        vec![Line::from("(no variables)").style(palette.muted)]
     } else {
         let key_w = preview
             .iter()
@@ -1137,16 +1202,13 @@ fn draw_env_picker(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
                 let mut spans = vec![
                     Span::styled(
                         format!("{:<width$}", entry.key, width = key_w),
-                        Style::default().fg(Color::Cyan),
+                        palette.kv_key,
                     ),
-                    Span::styled(" = ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(" = ", palette.muted),
                     Span::raw(display_val),
                 ];
                 if entry.secret {
-                    spans.push(Span::styled(
-                        " [private]",
-                        Style::default().fg(Color::Yellow),
-                    ));
+                    spans.push(Span::styled(" [private]", palette.secret_badge));
                 }
                 Line::from(spans)
             })
@@ -1157,7 +1219,7 @@ fn draw_env_picker(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
         Paragraph::new(var_lines).wrap(Wrap { trim: false }).block(
             Block::bordered()
                 .title(" variables ")
-                .border_style(Style::default().fg(Color::DarkGray)),
+                .border_style(palette.panel_unfocused),
         ),
         vars_area,
     );
@@ -1222,43 +1284,509 @@ fn draw_env_picker(frame: &mut Frame, app: &App, area: Rect, hit: &mut HitMap) {
 
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(choose_key, Style::default().fg(Color::Cyan)),
+            Span::styled(choose_key, palette.key_hint),
             Span::raw(choose_txt),
-            Span::styled(apply_key, Style::default().fg(Color::Cyan)),
+            Span::styled(apply_key, palette.key_hint),
             Span::raw(apply_txt),
             Span::raw(gap),
-            Span::styled(secrets_key, Style::default().fg(Color::Cyan)),
+            Span::styled(secrets_key, palette.key_hint),
             Span::raw(secrets_txt),
             Span::raw(gap),
-            Span::styled(close_key, Style::default().fg(Color::Cyan)),
+            Span::styled(close_key, palette.key_hint),
             Span::raw(close_txt),
         ])),
         footer_area,
     );
 }
 
+fn draw_theme_picker(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    hit: &mut HitMap,
+    palette: &ThemePalette,
+) {
+    let rows: Vec<String> = Theme::ALL
+        .iter()
+        .map(|&theme| format!("{:<7}  {}", theme.name(), theme.description()))
+        .collect();
+    let content_w = rows
+        .iter()
+        .map(|r| r.chars().count())
+        .max()
+        .unwrap_or(32)
+        .saturating_add(2); // leading `▸ ` / `  `
+    let modal_width = (content_w as u16 + 4).clamp(38, area.width.saturating_sub(2));
+    let modal_height = (Theme::ALL.len() as u16 + 5).clamp(7, area.height.saturating_sub(2));
+    let popup = Rect {
+        x: area.x + (area.width.saturating_sub(modal_width)) / 2,
+        y: area.y + (area.height.saturating_sub(modal_height)) / 2,
+        width: modal_width,
+        height: modal_height,
+    };
+
+    frame.render_widget(Clear, popup);
+    if palette.base != Style::new() {
+        frame.render_widget(Block::default().style(palette.base), popup);
+    }
+
+    let outer = Block::bordered()
+        .title(" switch theme ")
+        .border_style(palette.panel_focused);
+    let inner = outer.inner(popup);
+    frame.render_widget(outer, popup);
+
+    let [themes_area, footer_area] =
+        Layout::vertical([Constraint::Min(2), Constraint::Length(1)]).areas(inner);
+
+    let mut theme_lines: Vec<Line<'static>> = Vec::new();
+    for (idx, text) in rows.iter().enumerate() {
+        let is_cursor = idx == app.theme_picker_cursor();
+        let prefix = if is_cursor { "▸ " } else { "  " };
+        let style = if is_cursor {
+            palette.row_selected
+        } else {
+            Style::default()
+        };
+        theme_lines.push(Line::from(format!("{prefix}{text}")).style(style));
+    }
+
+    let themes_inner = themes_area;
+    frame.render_widget(Paragraph::new(theme_lines), themes_area);
+
+    let choose_key = " ↑↓ ";
+    let choose_txt = "choose  ";
+    let apply_key = "Enter ";
+    let apply_txt = "apply";
+    let gap = "  ";
+    let close_key = "Esc ";
+    let close_txt = "cancel";
+
+    let mut fx = footer_area.x;
+    let max_fx = footer_area.x.saturating_add(footer_area.width);
+    fx = fx
+        .saturating_add(choose_key.chars().count() as u16)
+        .saturating_add(choose_txt.chars().count() as u16);
+
+    let apply_w = (apply_key.chars().count() + apply_txt.chars().count()) as u16;
+    let apply_button = Rect {
+        x: fx,
+        y: footer_area.y,
+        width: apply_w.min(max_fx.saturating_sub(fx)),
+        height: footer_area.height.min(1),
+    };
+    fx = fx
+        .saturating_add(apply_w)
+        .saturating_add(gap.chars().count() as u16);
+
+    let close_w = (close_key.chars().count() + close_txt.chars().count()) as u16;
+    let close_button = Rect {
+        x: fx,
+        y: footer_area.y,
+        width: close_w.min(max_fx.saturating_sub(fx)),
+        height: footer_area.height.min(1),
+    };
+
+    hit.theme_modal = Some(ThemeModalHitMap {
+        popup,
+        themes_inner,
+        apply_button,
+        close_button,
+    });
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(choose_key, palette.key_hint),
+            Span::raw(choose_txt),
+            Span::styled(apply_key, palette.key_hint),
+            Span::raw(apply_txt),
+            Span::raw(gap),
+            Span::styled(close_key, palette.key_hint),
+            Span::raw(close_txt),
+        ])),
+        footer_area,
+    );
+}
+
+fn draw_method_picker(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    hit: &mut HitMap,
+    palette: &ThemePalette,
+) {
+    let modal_width = 36u16.clamp(24, area.width.saturating_sub(2));
+    let modal_height = (METHODS.len() as u16 + 5).clamp(7, area.height.saturating_sub(2));
+    let popup = Rect {
+        x: area.x + (area.width.saturating_sub(modal_width)) / 2,
+        y: area.y + (area.height.saturating_sub(modal_height)) / 2,
+        width: modal_width,
+        height: modal_height,
+    };
+
+    frame.render_widget(Clear, popup);
+    if palette.base != Style::new() {
+        frame.render_widget(Block::default().style(palette.base), popup);
+    }
+
+    let outer = Block::bordered()
+        .title(" select method ")
+        .border_style(palette.panel_focused);
+    let inner = outer.inner(popup);
+    frame.render_widget(outer, popup);
+
+    let [methods_area, footer_area] =
+        Layout::vertical([Constraint::Min(2), Constraint::Length(1)]).areas(inner);
+
+    let active_method = app
+        .selected_entry()
+        .map(|e| e.request.method.as_str())
+        .unwrap_or("");
+
+    let mut method_lines: Vec<Line<'static>> = Vec::new();
+    for (idx, &method) in METHODS.iter().enumerate() {
+        let is_cursor = idx == app.method_picker_cursor();
+        let is_active = method.eq_ignore_ascii_case(active_method);
+        let prefix = if is_cursor { "▸ " } else { "  " };
+        let dot = if is_active { " ●" } else { "" };
+        let method_style = if is_cursor {
+            palette.row_selected
+        } else {
+            Style::default().fg(palette.method_color(method)).bold()
+        };
+        let row_line = Line::from(vec![
+            Span::styled(prefix, if is_cursor { palette.row_selected } else { Style::default() }),
+            Span::styled(format!("{method:<8}"), method_style),
+            Span::styled(dot, if is_cursor { palette.row_selected } else { palette.env_active }),
+        ]);
+        method_lines.push(if is_cursor {
+            row_line.style(palette.row_selected)
+        } else {
+            row_line
+        });
+    }
+
+    frame.render_widget(Paragraph::new(method_lines), methods_area);
+
+    let choose_key = " ↑↓ ";
+    let choose_txt = "choose  ";
+    let apply_key = "Enter ";
+    let apply_txt = "apply";
+    let gap = "  ";
+    let close_key = "Esc ";
+    let close_txt = "cancel";
+
+    let mut fx = footer_area.x;
+    let max_fx = footer_area.x.saturating_add(footer_area.width);
+    fx = fx
+        .saturating_add(choose_key.chars().count() as u16)
+        .saturating_add(choose_txt.chars().count() as u16);
+
+    let apply_w = (apply_key.chars().count() + apply_txt.chars().count()) as u16;
+    let apply_button = Rect {
+        x: fx,
+        y: footer_area.y,
+        width: apply_w.min(max_fx.saturating_sub(fx)),
+        height: footer_area.height.min(1),
+    };
+    fx = fx
+        .saturating_add(apply_w)
+        .saturating_add(gap.chars().count() as u16);
+
+    let close_w = (close_key.chars().count() + close_txt.chars().count()) as u16;
+    let close_button = Rect {
+        x: fx,
+        y: footer_area.y,
+        width: close_w.min(max_fx.saturating_sub(fx)),
+        height: footer_area.height.min(1),
+    };
+
+    hit.method_modal = Some(MethodModalHitMap {
+        popup,
+        methods_inner: methods_area,
+        apply_button,
+        close_button,
+    });
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(choose_key, palette.key_hint),
+            Span::raw(choose_txt),
+            Span::styled(apply_key, palette.key_hint),
+            Span::raw(apply_txt),
+            Span::raw(gap),
+            Span::styled(close_key, palette.key_hint),
+            Span::raw(close_txt),
+        ])),
+        footer_area,
+    );
+}
+
+fn draw_add_dialog(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    hit: &mut HitMap,
+    palette: &ThemePalette,
+) {
+    let Some(step) = app.add_dialog() else {
+        return;
+    };
+
+    match step {
+        AddStep::Choose { options, cursor } => {
+            let target_label = app.add_request_target_label();
+            let labels: Vec<(String, String)> = options
+                .iter()
+                .map(|&kind| match kind {
+                    AddKind::Request => {
+                        let desc = target_label
+                            .as_deref()
+                            .map(|t| format!("in {t}"))
+                            .unwrap_or_else(|| "sample POST request".to_string());
+                        ("New script".to_string(), desc)
+                    }
+                    AddKind::HttpFile => (
+                        "New .http file".to_string(),
+                        "with sample POST request".to_string(),
+                    ),
+                    AddKind::Folder => {
+                        let name = if app.is_workspace() {
+                            "New folder"
+                        } else {
+                            "New collection"
+                        };
+                        let loc = if app.current_dir().is_empty() {
+                            "in root".to_string()
+                        } else {
+                            format!("in {}/", app.current_dir())
+                        };
+                        (name.to_string(), loc)
+                    }
+                })
+                .collect();
+
+            let content_w = labels
+                .iter()
+                .map(|(l, d)| 2 + l.chars().count().max(15) + 2 + d.chars().count())
+                .max()
+                .unwrap_or(34);
+            let modal_width = (content_w as u16 + 4).clamp(40, area.width.saturating_sub(2));
+            let modal_height = (options.len() as u16 + 5).clamp(6, area.height.saturating_sub(2));
+            let popup = Rect {
+                x: area.x + (area.width.saturating_sub(modal_width)) / 2,
+                y: area.y + (area.height.saturating_sub(modal_height)) / 2,
+                width: modal_width,
+                height: modal_height,
+            };
+
+            frame.render_widget(Clear, popup);
+            if palette.base != Style::new() {
+                frame.render_widget(Block::default().style(palette.base), popup);
+            }
+
+            let outer = Block::bordered()
+                .title(" add ")
+                .border_style(palette.panel_focused);
+            let inner = outer.inner(popup);
+            frame.render_widget(outer, popup);
+
+            let [options_area, footer_area] =
+                Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+
+            let lines: Vec<Line<'static>> = labels
+                .iter()
+                .enumerate()
+                .map(|(idx, (title, desc))| {
+                    let is_cursor = idx == *cursor;
+                    let prefix = if is_cursor { "▸ " } else { "  " };
+                    if is_cursor {
+                        Line::from(format!("{prefix}{title:<15}  {desc}"))
+                            .style(palette.row_selected)
+                    } else {
+                        Line::from(vec![
+                            Span::raw(format!("{prefix}{title:<15}  ")),
+                            Span::styled(desc.clone(), palette.muted),
+                        ])
+                    }
+                })
+                .collect();
+            frame.render_widget(Paragraph::new(lines), options_area);
+
+            let choose_key = " ↑↓ ";
+            let choose_txt = "choose  ";
+            let confirm_key = "Enter ";
+            let confirm_txt = "next";
+            let gap = "  ";
+            let cancel_key = "Esc ";
+            let cancel_txt = "cancel";
+
+            let mut fx = footer_area.x;
+            let max_fx = footer_area.x.saturating_add(footer_area.width);
+            fx = fx
+                .saturating_add(choose_key.chars().count() as u16)
+                .saturating_add(choose_txt.chars().count() as u16);
+
+            let confirm_w = (confirm_key.chars().count() + confirm_txt.chars().count()) as u16;
+            let confirm_button = Rect {
+                x: fx,
+                y: footer_area.y,
+                width: confirm_w.min(max_fx.saturating_sub(fx)),
+                height: footer_area.height.min(1),
+            };
+            fx = fx
+                .saturating_add(confirm_w)
+                .saturating_add(gap.chars().count() as u16);
+
+            let cancel_w = (cancel_key.chars().count() + cancel_txt.chars().count()) as u16;
+            let cancel_button = Rect {
+                x: fx,
+                y: footer_area.y,
+                width: cancel_w.min(max_fx.saturating_sub(fx)),
+                height: footer_area.height.min(1),
+            };
+
+            hit.add_modal = Some(AddModalHitMap {
+                popup,
+                options_inner: options_area,
+                confirm_button,
+                cancel_button,
+            });
+
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(choose_key, palette.key_hint),
+                    Span::raw(choose_txt),
+                    Span::styled(confirm_key, palette.key_hint),
+                    Span::raw(confirm_txt),
+                    Span::raw(gap),
+                    Span::styled(cancel_key, palette.key_hint),
+                    Span::raw(cancel_txt),
+                ])),
+                footer_area,
+            );
+        }
+        AddStep::Input {
+            kind,
+            value,
+            cursor,
+            ..
+        } => {
+            let (title, prompt) = match kind {
+                AddKind::Request => (" new script ", "Request name: "),
+                AddKind::HttpFile => (" new .http file ", "File name (.http): "),
+                AddKind::Folder => {
+                    if app.is_workspace() {
+                        (" new folder ", "Folder name: ")
+                    } else {
+                        (" new collection ", "Collection name: ")
+                    }
+                }
+            };
+
+            let modal_width = 52u16.clamp(34, area.width.saturating_sub(2));
+            let modal_height = 6u16.clamp(5, area.height.saturating_sub(2));
+            let popup = Rect {
+                x: area.x + (area.width.saturating_sub(modal_width)) / 2,
+                y: area.y + (area.height.saturating_sub(modal_height)) / 2,
+                width: modal_width,
+                height: modal_height,
+            };
+
+            frame.render_widget(Clear, popup);
+            if palette.base != Style::new() {
+                frame.render_widget(Block::default().style(palette.base), popup);
+            }
+
+            let outer = Block::bordered()
+                .title(title)
+                .border_style(palette.panel_editing);
+            let inner = outer.inner(popup);
+            frame.render_widget(outer, popup);
+
+            let [input_area, _spacer, footer_area] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Min(0),
+                Constraint::Length(1),
+            ])
+            .areas(inner);
+
+            let mut spans = vec![Span::styled(prompt, palette.kv_key)];
+            let chars: Vec<char> = value.chars().collect();
+            let pos = (*cursor).min(chars.len());
+            if pos > 0 {
+                spans.push(Span::raw(chars[..pos].iter().collect::<String>()));
+            }
+            if pos < chars.len() {
+                spans.push(Span::styled(chars[pos].to_string(), palette.cursor));
+                if pos + 1 < chars.len() {
+                    spans.push(Span::raw(chars[pos + 1..].iter().collect::<String>()));
+                }
+            } else {
+                spans.push(Span::styled(" ", palette.cursor));
+            }
+            frame.render_widget(Paragraph::new(Line::from(spans)), input_area);
+
+            let confirm_key = " Enter ";
+            let confirm_txt = "create";
+            let gap = "  ";
+            let cancel_key = "Esc ";
+            let cancel_txt = "back";
+
+            let mut fx = footer_area.x;
+            let max_fx = footer_area.x.saturating_add(footer_area.width);
+            let confirm_w = (confirm_key.chars().count() + confirm_txt.chars().count()) as u16;
+            let confirm_button = Rect {
+                x: fx,
+                y: footer_area.y,
+                width: confirm_w.min(max_fx.saturating_sub(fx)),
+                height: footer_area.height.min(1),
+            };
+            fx = fx
+                .saturating_add(confirm_w)
+                .saturating_add(gap.chars().count() as u16);
+
+            let cancel_w = (cancel_key.chars().count() + cancel_txt.chars().count()) as u16;
+            let cancel_button = Rect {
+                x: fx,
+                y: footer_area.y,
+                width: cancel_w.min(max_fx.saturating_sub(fx)),
+                height: footer_area.height.min(1),
+            };
+
+            hit.add_modal = Some(AddModalHitMap {
+                popup,
+                options_inner: input_area,
+                confirm_button,
+                cancel_button,
+            });
+
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(confirm_key, palette.key_hint),
+                    Span::raw(confirm_txt),
+                    Span::raw(gap),
+                    Span::styled(cancel_key, palette.key_hint),
+                    Span::raw(cancel_txt),
+                ])),
+                footer_area,
+            );
+        }
+    }
+}
+
 fn pretty_or_raw(record: &ResponseRecord) -> String {
     fmt::pretty_json(record).unwrap_or_else(|| record.body.clone())
 }
 
-fn status_style(status: u16) -> Style {
-    let color = match status {
-        200..=299 => Color::Green,
-        300..=399 => Color::Cyan,
-        400..=499 => Color::Yellow,
-        _ => Color::Red,
-    };
-    Style::default().fg(color).bold()
-}
-
-fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_status(frame: &mut Frame, app: &App, area: Rect, palette: &ThemePalette) {
     let line = if app.is_filtering() {
         Line::from(vec![
-            Span::styled("filter: ", Style::default().fg(Color::DarkGray)),
+            Span::styled("filter: ", palette.muted),
             Span::raw(app.filter().to_string()),
             Span::styled(
                 format!("  ({} of {})", app.selected_count(), app.entry_count()),
-                Style::default().fg(Color::DarkGray),
+                palette.muted,
             ),
         ])
     } else if let Some(message) = app.message() {
@@ -1266,58 +1794,56 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
     } else if app.is_editing() {
         match app.edit_mode() {
             EditMode::Url { .. } | EditMode::Kv { .. } => Line::from(vec![
-                Span::styled(
-                    " EDIT ",
-                    Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
-                ),
+                Span::styled(" EDIT ", palette.edit_badge),
                 Span::raw(" "),
-                Span::styled("Enter", Style::default().fg(Color::Cyan)),
+                Span::styled("Enter", palette.key_hint),
                 Span::raw(" apply  "),
-                Span::styled("Esc", Style::default().fg(Color::Cyan)),
+                Span::styled("Esc", palette.key_hint),
                 Span::raw(" cancel  "),
-                Span::styled("←/→/Home/End", Style::default().fg(Color::Cyan)),
+                Span::styled("←/→/Home/End", palette.key_hint),
                 Span::raw(" move"),
             ]),
             EditMode::Body { .. } => Line::from(vec![
-                Span::styled(
-                    " EDIT BODY ",
-                    Style::default().fg(Color::Black).bg(Color::Yellow).bold(),
-                ),
+                Span::styled(" EDIT BODY ", palette.edit_badge),
                 Span::raw(" "),
-                Span::styled("Esc", Style::default().fg(Color::Cyan)),
+                Span::styled("Esc", palette.key_hint),
                 Span::raw(" apply  "),
-                Span::styled("Ctrl+S", Style::default().fg(Color::Cyan)),
+                Span::styled("Ctrl+S", palette.key_hint),
                 Span::raw(" apply & save  "),
-                Span::styled("Arrows", Style::default().fg(Color::Cyan)),
+                Span::styled("Arrows", palette.key_hint),
                 Span::raw(" move"),
             ]),
             EditMode::None => Line::from(""),
         }
     } else if app.show_help() {
         Line::from(vec![
-            Span::styled("m", Style::default().fg(Color::Cyan)),
+            Span::styled("m", palette.key_hint),
             Span::raw(" method  "),
-            Span::styled("u", Style::default().fg(Color::Cyan)),
+            Span::styled("u", palette.key_hint),
             Span::raw(" url  "),
-            Span::styled("a/i/d", Style::default().fg(Color::Cyan)),
+            Span::styled("a/i/d", palette.key_hint),
             Span::raw(" hdr/param  "),
-            Span::styled("b/t", Style::default().fg(Color::Cyan)),
+            Span::styled("b/t", palette.key_hint),
             Span::raw(" body/type  "),
-            Span::styled("^E", Style::default().fg(Color::Cyan)),
+            Span::styled("^E", palette.key_hint),
             Span::raw(" $EDITOR  "),
-            Span::styled("^S", Style::default().fg(Color::Cyan)),
+            Span::styled("^S", palette.key_hint),
             Span::raw(" save  "),
-            Span::styled("r", Style::default().fg(Color::Cyan)),
+            Span::styled("^D", palette.key_hint),
+            Span::raw(" dup  "),
+            Span::styled("^Enter", palette.key_hint),
             Span::raw(" send  "),
-            Span::styled("e/E", Style::default().fg(Color::Cyan)),
+            Span::styled("e/E", palette.key_hint),
             Span::raw(" env  "),
-            Span::styled("R", Style::default().fg(Color::Cyan)),
+            Span::styled("T", palette.key_hint),
+            Span::raw(" theme  "),
+            Span::styled("R", palette.key_hint),
             Span::raw(" reload  "),
-            Span::styled("^B/\\", Style::default().fg(Color::Cyan)),
+            Span::styled("^B/\\", palette.key_hint),
             Span::raw(" sidebar  "),
-            Span::styled("M", Style::default().fg(Color::Cyan)),
+            Span::styled("M", palette.key_hint),
             Span::raw(" mouse  "),
-            Span::styled("?", Style::default().fg(Color::Cyan)),
+            Span::styled("?", palette.key_hint),
             Span::raw(" hide"),
         ])
     } else {
@@ -1327,23 +1853,25 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
             format!("{}/{}", app.selected_position() + 1, app.selected_count())
         };
         Line::from(vec![
-            Span::styled(format!(" {pos} "), Style::default().fg(Color::DarkGray)),
-            Span::styled("· ", Style::default().fg(Color::DarkGray)),
-            Span::styled("1-4", Style::default().fg(Color::Cyan)),
+            Span::styled(format!(" {pos} "), palette.muted),
+            Span::styled("· ", palette.muted),
+            Span::styled("1-4", palette.key_hint),
             Span::raw(" tabs  "),
-            Span::styled("m/u/a/i/b", Style::default().fg(Color::Cyan)),
+            Span::styled("m/u/a/i/b", palette.key_hint),
             Span::raw(" edit  "),
-            Span::styled("^S", Style::default().fg(Color::Cyan)),
+            Span::styled("^S", palette.key_hint),
             Span::raw(" save  "),
-            Span::styled("e/E", Style::default().fg(Color::Cyan)),
+            Span::styled("^D", palette.key_hint),
+            Span::raw(" dup  "),
+            Span::styled("e/E", palette.key_hint),
             Span::raw(" env  "),
-            Span::styled("r", Style::default().fg(Color::Cyan)),
+            Span::styled("^Enter", palette.key_hint),
             Span::raw(" send  "),
-            Span::styled("?", Style::default().fg(Color::Cyan)),
+            Span::styled("?", palette.key_hint),
             Span::raw(" keys"),
         ])
     };
-    frame.render_widget(Paragraph::new(line), area);
+    frame.render_widget(Paragraph::new(line).style(palette.status_bar), area);
 }
 
 #[cfg(test)]
@@ -1384,7 +1912,9 @@ mod tests {
         let mut env = Environment::new("dev");
         env.set("base_url", "https://dev.test");
         store.save_env(&env).unwrap();
-        (App::load(&store, None).unwrap(), dir)
+        let mut app = App::load(&store, None).unwrap();
+        app.enter_dir("demo");
+        (app, dir)
     }
 
     fn render_with_hit(app: &App, width: u16, height: u16) -> (String, HitMap) {
@@ -1432,7 +1962,7 @@ mod tests {
         assert!(text.contains("list users"), "{text}");
         assert!(text.contains("GET"), "{text}");
         assert!(text.contains("https://api.test/users"), "{text}");
-        assert!(text.contains("press r"), "{text}");
+        assert!(text.contains("press Ctrl+Enter"), "{text}");
     }
 
     #[test]
@@ -1695,12 +2225,16 @@ mod tests {
         assert!(!app.is_editing());
         assert_eq!(app.focus(), Pane::Response);
 
-        // 4. Clicking Method badge cycles POST -> PUT; clicking URL opens URL editor.
+        // 4. Clicking Method badge opens the method picker; clicking URL opens URL editor.
         let (_, hit) = render_with_hit(&app, 110, 28);
         app.handle_mouse(
             mouse_click(hit.method_badge.x + 1, hit.method_badge.y),
             &hit,
         );
+        assert!(app.method_picker_open());
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.method_picker_open());
         assert_eq!(app.selected_entry().unwrap().request.method, "PUT");
 
         let (_, hit) = render_with_hit(&app, 110, 28);
@@ -1754,7 +2288,7 @@ mod tests {
             headers: vec![("x-test".into(), "1".into())],
             content_type: Some("application/json".into()),
             body_kind: BodyKind::Text,
-            body: "{}".into(),
+            body: (1..=30).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n"),
             final_url: "https://dev.test/users".into(),
         });
         let (_, hit) = render_with_hit(&app, 110, 28);
@@ -1764,8 +2298,17 @@ mod tests {
             .find(|(_, tab)| *tab == ResponseTab::Headers)
             .unwrap()
             .0;
+        let resp_body_tab = hit
+            .response_tabs
+            .iter()
+            .find(|(_, tab)| *tab == ResponseTab::Body)
+            .unwrap()
+            .0;
         app.handle_mouse(mouse_click(resp_hdr_tab.x + 1, resp_hdr_tab.y), &hit);
         assert_eq!(app.response_tab(), ResponseTab::Headers);
+        app.handle_mouse(mouse_click(resp_body_tab.x + 1, resp_body_tab.y), &hit);
+        assert_eq!(app.response_tab(), ResponseTab::Body);
+        let (_, hit) = render_with_hit(&app, 110, 28);
 
         // 8. Scroll wheel scrolls Response pane and navigates List under cursor.
         app.handle_mouse(
@@ -1795,10 +2338,7 @@ mod tests {
         let (_, hit_clean) = render_with_hit(&app, 110, 28);
         assert_eq!(hit_clean.save_button.width, 0);
 
-        app.handle_mouse(
-            mouse_click(hit_clean.method_badge.x + 1, hit_clean.method_badge.y),
-            &hit_clean,
-        );
+        app.handle_key(KeyCode::Char('m'), KeyModifiers::NONE);
         assert!(app.selected_is_dirty());
         let (dirty_text, hit_dirty) = render_with_hit(&app, 110, 28);
         assert!(dirty_text.contains(" Save "), "{dirty_text}");
@@ -2027,6 +2567,7 @@ mod tests {
 
         let ws = Workspace::load(&root).unwrap();
         let mut app = App::load_workspace(ws, None).unwrap();
+        app.enter_dir("api");
 
         // With no environment selected: `{{host}}` and `{{missing_path}}` are red-highlighted.
         assert_eq!(
@@ -2123,11 +2664,15 @@ mod tests {
         assert_eq!(hit_collapsed.list_area.width, 0);
         assert_eq!(hit_collapsed.request_area.width, 110);
 
-        // Tab / BackTab skip hidden List pane and cycle cleanly between Request and Response.
+        // Tab / BackTab skip hidden List pane and cycle cleanly between Request, Response, and Url.
         app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(app.focus(), Pane::Response);
         app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.focus(), Pane::Url);
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(app.focus(), Pane::Request);
+        app.handle_key(KeyCode::BackTab, KeyModifiers::NONE);
+        assert_eq!(app.focus(), Pane::Url);
         app.handle_key(KeyCode::BackTab, KeyModifiers::NONE);
         assert_eq!(app.focus(), Pane::Response);
 
@@ -2142,7 +2687,9 @@ mod tests {
         assert!(!app.sidebar_collapsed());
         assert_eq!(app.focus(), Pane::List);
 
-        // `Ctrl+B` works regardless of focused pane (Request, Response, List) and even while editing.
+        // `Ctrl+B` works regardless of focused pane (Url, Request, Response, List) and even while editing.
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.focus(), Pane::Url);
         app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
         assert_eq!(app.focus(), Pane::Request);
         app.handle_key(KeyCode::Char('b'), KeyModifiers::CONTROL);
@@ -2174,6 +2721,230 @@ mod tests {
         // `Ctrl+B` even works while filtering.
         app.handle_key(KeyCode::Char('b'), KeyModifiers::CONTROL);
         assert!(app.sidebar_collapsed());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn norton_theme_renders_commander_blue_background_and_switches_via_modal_and_key() {
+        let (mut app, dir) = app();
+        assert_eq!(app.theme(), super::super::theme::Theme::Default);
+
+        let (text, hit) = render_with_hit(&app, 110, 24);
+        assert!(text.contains("[ Theme: default ]"), "{text}");
+
+        // Clicking the theme badge opens the theme switcher modal.
+        app.handle_mouse(
+            mouse_click(hit.theme_badge.x + 2, hit.theme_badge.y),
+            &hit,
+        );
+        assert!(app.theme_picker_open());
+
+        let (modal_text, modal_hit) = render_with_hit(&app, 110, 24);
+        assert!(modal_text.contains("switch theme"), "{modal_text}");
+        assert!(modal_text.contains("norton"), "{modal_text}");
+        let modal_rects = modal_hit.theme_modal.clone().expect("theme modal hit map");
+
+        // Clicking `norton` (row 1) immediately switches the live screen theme!
+        app.handle_mouse(
+            mouse_click(modal_rects.themes_inner.x + 2, modal_rects.themes_inner.y + 1),
+            &modal_hit,
+        );
+        assert!(app.theme_picker_open());
+        assert_eq!(app.theme_picker_cursor(), 1);
+        assert_eq!(app.theme(), super::super::theme::Theme::Norton);
+
+        // Cancelling with Esc restores the previous theme (`default`).
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!app.theme_picker_open());
+        assert_eq!(app.theme(), super::super::theme::Theme::Default);
+
+        // Re-open, select `norton`, and click `apply_button` to keep it.
+        app.handle_mouse(
+            mouse_click(hit.theme_badge.x + 2, hit.theme_badge.y),
+            &hit,
+        );
+        app.handle_mouse(
+            mouse_click(modal_rects.themes_inner.x + 2, modal_rects.themes_inner.y + 1),
+            &modal_hit,
+        );
+        app.handle_mouse(
+            mouse_click(modal_rects.apply_button.x + 1, modal_rects.apply_button.y),
+            &modal_hit,
+        );
+        assert!(!app.theme_picker_open());
+        assert_eq!(app.theme(), super::super::theme::Theme::Norton);
+        assert_eq!(app.message(), Some("theme: norton"));
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(110, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw(frame, &app);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        // Top bar uses cyan background, main panels use Norton blue background.
+        assert_eq!(buffer[(10, 0)].bg, Color::Cyan);
+        assert_eq!(buffer[(5, 5)].bg, Color::Blue);
+
+        // `Shift+T` still quick-cycles to the next theme (`borland`).
+        app.handle_key(KeyCode::Char('T'), KeyModifiers::SHIFT);
+        assert_eq!(app.theme(), super::super::theme::Theme::Borland);
+        assert_eq!(app.message(), Some("theme: borland"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sidebar_width_scales_with_content_between_min_and_max() {
+        let (app, dir) = app();
+        // Short names on a very wide terminal stay compact instead of taking 30% (60 cols).
+        let (_, hit_wide) = render_with_hit(&app, 200, 24);
+        assert!(hit_wide.list_area.width >= 26);
+        assert!(hit_wide.list_area.width <= 36);
+
+        // Even on a narrow terminal, sidebar respects the minimum width.
+        let (_, hit_narrow) = render_with_hit(&app, 80, 24);
+        assert!(hit_narrow.list_area.width >= 26);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn url_pane_up_down_opens_method_picker_and_keeps_url_cursor_after_closing() {
+        let (mut app, dir) = app();
+        // Tab into URL pane (enters EditMode::Url with cursor).
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.focus(), Pane::Url);
+        assert!(matches!(app.edit_mode(), EditMode::Url { .. }));
+
+        // Pressing Down opens the method picker dialog.
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        assert!(app.method_picker_open());
+
+        let (text, _hit) = render_with_hit(&app, 100, 24);
+        assert!(text.contains("select method"), "{text}");
+        assert!(text.contains("DELETE"), "{text}");
+
+        // Move down to POST and press Enter -> updates method and keeps URL edit active.
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.method_picker_open());
+        assert_eq!(app.selected_entry().unwrap().request.method, "POST");
+        assert!(matches!(app.edit_mode(), EditMode::Url { .. }));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn space_in_collections_opens_contextual_add_dialog_and_creates_items() {
+        let root = std::env::temp_dir().join(format!("yap-ui-add-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("users")).unwrap();
+        std::fs::write(
+            root.join("users/crud.http"),
+            "### List users\nGET https://api.test/users\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(&root).unwrap();
+        let mut app = App::load_workspace(ws, None).unwrap();
+
+        // 1. At root, folder `users/` is selected -> Space must NOT offer `New script`.
+        app.handle_key(KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!(app.add_dialog_open());
+        let text = render(&app, 100, 24);
+        assert!(!text.contains("New script"), "{text}");
+        assert!(text.contains("New .http file"), "{text}");
+        assert!(text.contains("New folder"), "{text}");
+
+        // 2. Choose `New folder` (index 1) and create `payments`.
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        for c in "payments".chars() {
+            app.handle_key(KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.add_dialog_open());
+        assert!(root.join("payments").is_dir());
+        assert!(app.rows().iter().any(|r| r.label == "payments"));
+
+        // 3. Enter empty `payments/` (`..` is selected) -> still no `New script`; create `charge.http`.
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.current_dir(), "payments");
+        app.handle_key(KeyCode::Char(' '), KeyModifiers::NONE);
+        let text = render(&app, 100, 24);
+        assert!(!text.contains("New script"), "{text}");
+        assert!(text.contains("New .http file"), "{text}");
+
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE); // choose New .http file
+        for c in "charge".chars() {
+            app.handle_key(KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.add_dialog_open());
+        assert!(root.join("payments/charge.http").is_file());
+        assert_eq!(
+            app.selected_entry().unwrap().request.name,
+            "Sample POST request"
+        );
+        assert_eq!(app.selected_entry().unwrap().request.method, "POST");
+
+        // 4. Now a request inside `charge.http` is selected -> Space offers `New script`!
+        app.handle_key(KeyCode::Char(' '), KeyModifiers::NONE);
+        let text = render(&app, 100, 24);
+        assert!(text.contains("New script"), "{text}");
+        assert!(text.contains("in charge.http"), "{text}");
+
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE); // choose New script
+        for c in "Refund".chars() {
+            app.handle_key(KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.add_dialog_open());
+        assert_eq!(app.selected_entry().unwrap().request.name, "Refund");
+        let saved_http = std::fs::read_to_string(root.join("payments/charge.http")).unwrap();
+        assert!(saved_http.contains("### Refund"), "{saved_http}");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn scrolling_body_past_bottom_clamps_so_scrolling_up_works_immediately() {
+        let dir = std::env::temp_dir().join(format!("yap-ui-scroll-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(&dir);
+        store.ensure_layout().unwrap();
+        let mut collection = Collection::new("demo");
+        let mut req = RequestDef::new("long body", "POST", "https://api.test/long");
+        let body_text = (1..=30)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        req.body = Some(Body {
+            lang: BodyLang::Text,
+            content: body_text,
+        });
+        collection.requests.push(req);
+        store.save_collection(&collection).unwrap();
+
+        let mut app = App::load(&store, None).unwrap();
+        app.enter_dir("demo");
+        app.handle_key(KeyCode::Char('3'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE); // Url
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE); // Request
+
+        let (_, hit) = render_with_hit(&app, 100, 24);
+        app.sync_scroll_bounds(hit.request_max_scroll, hit.response_max_scroll);
+        assert!(hit.request_max_scroll > 0);
+
+        // Scroll way past the bottom (100 times).
+        for _ in 0..100 {
+            app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        }
+        assert_eq!(app.request_scroll(), hit.request_max_scroll);
+
+        // A single Up press immediately scrolls up by 1!
+        app.handle_key(KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.request_scroll(), hit.request_max_scroll - 1);
 
         std::fs::remove_dir_all(&dir).ok();
     }
