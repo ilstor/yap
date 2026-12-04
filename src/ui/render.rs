@@ -1237,8 +1237,12 @@ fn draw_response(
                 );
             }
             BodyKind::Text => {
-                let body = pretty_or_raw(record);
-                lines.extend(body.lines().map(|line| Line::from(line.to_string())));
+                if let Some(cached) = app.cached_response_body() {
+                    lines.extend(cached.iter().cloned());
+                } else {
+                    let body = pretty_or_raw(record);
+                    lines.extend(body.lines().map(|line| Line::from(line.to_string())));
+                }
             }
         },
         ResponseTab::Headers => {

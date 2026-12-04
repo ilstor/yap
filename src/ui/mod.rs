@@ -42,6 +42,7 @@ enum WorkerMessage {
     Done {
         record: Box<ResponseRecord>,
         script: ScriptOutcome,
+        cached_body: Option<app::CachedResponseBody>,
     },
     Failed(String),
 }
@@ -115,9 +116,11 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io
         // a response that arrived since the last frame
         if let Ok(message) = rx.try_recv() {
             match message {
-                WorkerMessage::Done { record, script } => {
-                    app.finish_request_with_script(*record, script)
-                }
+                WorkerMessage::Done {
+                    record,
+                    script,
+                    cached_body,
+                } => app.finish_request_with_script_and_cache(*record, script, cached_body),
                 WorkerMessage::Failed(error) => app.fail_request(&error),
             }
             worker = None;
@@ -169,9 +172,11 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io
                                     &executed.record,
                                 );
                                 pre_outcome.merge_post(post_outcome);
+                                let cached_body = app::format_response_body(&executed.record);
                                 WorkerMessage::Done {
                                     record: Box::new(executed.record),
                                     script: pre_outcome,
+                                    cached_body,
                                 }
                             }
                             Err(error) => WorkerMessage::Failed(error.to_string()),

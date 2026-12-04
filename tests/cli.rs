@@ -590,3 +590,41 @@ fn explicit_workspace_flag_works_from_outside_the_http_directory() {
 
     std::fs::remove_dir_all(&ws_dir).ok();
 }
+
+#[test]
+fn large_json_streams_full_on_pipe_and_out_writes_exact_bytes() {
+    let items = (0..3_000)
+        .map(|i| format!(r#"{{"id":{i},"pad":"xxxxxxxxxx"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let body = format!(r#"{{"meta":{{"z":1,"a":2}},"items":[{items}],"next_cursor":"end"}}"#);
+    assert!(body.len() >= 64 * 1024);
+
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .into_bytes();
+
+    let base = canned_server(response);
+    let scratch = Scratch::new();
+    let out_file = scratch.dir.join("full.json");
+
+    let run = scratch.ok(&[
+        "run",
+        &format!("{base}/items"),
+        "--out",
+        out_file.to_str().unwrap(),
+    ]);
+    let stdout = out(&run);
+    assert!(stdout.contains("200 OK"));
+    assert!(stdout.contains("\"id\": 0"));
+    assert!(stdout.contains("\"id\": 2999"));
+    assert!(stdout.contains("\"next_cursor\": \"end\""));
+    assert!(!stdout.contains("more items"));
+    assert!(stdout.contains("wrote "));
+
+    let written = std::fs::read_to_string(&out_file).unwrap();
+    assert_eq!(written, body);
+}

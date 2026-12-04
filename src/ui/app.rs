@@ -440,6 +440,7 @@ pub struct App {
     mouse_capture: bool,
 
     response: Option<ResponseRecord>,
+    cached_response_body: Option<CachedResponseBody>,
     script_outcome: Option<ScriptOutcome>,
     response_tab: ResponseTab,
     pending: bool,
@@ -453,6 +454,37 @@ pub struct App {
     theme: Theme,
 
     pub quit: bool,
+}
+
+/// Pre-formatted response body lines computed on the worker thread so the UI
+/// draw loop never parses or re-wraps large JSON payloads at 16 fps.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedResponseBody {
+    pub lines: Vec<ratatui::text::Line<'static>>,
+    pub omitted: usize,
+}
+
+/// Format a JSON response body off the UI thread using the streaming printer.
+pub(crate) fn format_response_body(record: &ResponseRecord) -> Option<CachedResponseBody> {
+    if record.body_kind != crate::model::BodyKind::Text
+        || record.body.trim().is_empty()
+        || !fmt::looks_like_json(record)
+    {
+        return None;
+    }
+
+    let mut buf = Vec::new();
+    match fmt::pretty_json_streamed(record.body.as_bytes(), fmt::BudgetCfg::default(), &mut buf) {
+        fmt::PrettyResult::Ok { omitted } => {
+            let text = String::from_utf8(buf).ok()?;
+            let lines = text
+                .lines()
+                .map(|line| ratatui::text::Line::from(line.to_string()))
+                .collect();
+            Some(CachedResponseBody { lines, omitted })
+        }
+        fmt::PrettyResult::Err { .. } => None,
+    }
 }
 
 impl App {
@@ -607,6 +639,7 @@ impl App {
             editor_requested: false,
             mouse_capture: true,
             response: None,
+            cached_response_body: None,
             script_outcome: None,
             response_tab: ResponseTab::Body,
             pending: false,
@@ -2668,21 +2701,41 @@ impl App {
         self.pending = true;
     }
 
-    pub fn finish_request(&mut self, mut record: ResponseRecord) {
+    pub fn finish_request(&mut self, record: ResponseRecord) {
+        let cached = format_response_body(&record);
+        self.finish_request_with_cached(record, cached);
+    }
+
+    pub(crate) fn finish_request_with_cached(
+        &mut self,
+        mut record: ResponseRecord,
+        cached: Option<CachedResponseBody>,
+    ) {
         self.pending = false;
-        if record.body.len() > BODY_VIEW_CAP {
-            let full = record.body.len();
+        let full = record.body.len();
+        if full > BODY_VIEW_CAP {
             let mut cut = BODY_VIEW_CAP;
             while cut > 0 && !record.body.is_char_boundary(cut) {
                 cut -= 1;
             }
             record.body.truncate(cut);
+            if cached.is_none() {
+                self.note(&format!(
+                    "showing {} of {} bytes of the body — use `yap run … --out` for the whole thing",
+                    fmt::human_size(cut as u64),
+                    fmt::human_size(full as u64)
+                ));
+            }
+        }
+        if let Some(ref c) = cached
+            && c.omitted > 0
+        {
             self.note(&format!(
-                "showing {} of {} bytes of the body — use `yap run … --out` for the whole thing",
-                fmt::human_size(cut as u64),
-                fmt::human_size(full as u64)
+                "collapsed {} JSON items — use `yap run … --out` for the full body",
+                fmt::format_count(c.omitted)
             ));
         }
+        self.cached_response_body = cached;
         self.response = Some(record);
         self.response_scroll = 0;
         self.focus = Pane::Response;
@@ -2690,10 +2743,16 @@ impl App {
 
     /// Finish a request that also ran pre/post JS scripts: merge updated
     /// session globals, record test/log output, and refresh variable highlights.
-    pub fn finish_request_with_script(
+    pub fn finish_request_with_script(&mut self, record: ResponseRecord, outcome: ScriptOutcome) {
+        let cached = format_response_body(&record);
+        self.finish_request_with_script_and_cache(record, outcome, cached);
+    }
+
+    pub(crate) fn finish_request_with_script_and_cache(
         &mut self,
         record: ResponseRecord,
         outcome: ScriptOutcome,
+        cached: Option<CachedResponseBody>,
     ) {
         self.session_globals = outcome.globals.clone();
         let summary = if !outcome.errors.is_empty() {
@@ -2708,10 +2767,14 @@ impl App {
             None
         };
         self.script_outcome = Some(outcome);
-        self.finish_request(record);
+        self.message = None;
+        self.finish_request_with_cached(record, cached);
         self.recompute_prepared();
         if let Some(msg) = summary {
-            self.note(&msg);
+            match self.message.take() {
+                Some(prev) => self.note(&format!("{prev} · {msg}")),
+                None => self.note(&msg),
+            }
         }
     }
 
@@ -2724,6 +2787,10 @@ impl App {
         self.response.as_ref()
     }
 
+    pub fn cached_response_body(&self) -> Option<&[ratatui::text::Line<'static>]> {
+        self.cached_response_body.as_ref().map(|c| c.lines.as_slice())
+    }
+
     pub fn message(&self) -> Option<&str> {
         self.message.as_deref()
     }
@@ -2734,6 +2801,7 @@ impl App {
 
     pub fn clear_response(&mut self) {
         self.response = None;
+        self.cached_response_body = None;
         self.response_scroll = 0;
         self.message = None;
     }
@@ -4319,6 +4387,61 @@ mod tests {
 
         app_handle(&mut app, KeyCode::Char('c'));
         assert!(app.response().is_none());
+        assert!(app.cached_response_body().is_none());
+    }
+
+    #[test]
+    fn large_json_response_over_body_view_cap_is_cached_and_collapse_note_survives_scripts() {
+        let (mut app, _dir) = app_with(collections(), vec![]);
+        let item = r#"{"id":1,"name":"alice","payload":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},"#;
+        let count = (BODY_VIEW_CAP / item.len()) + 600;
+        let mut body = String::from("{\"items\":[");
+        for _ in 0..count {
+            body.push_str(item);
+        }
+        body.push_str("{\"id\":999}],\"next\":\"tail\"}");
+        assert!(body.len() > BODY_VIEW_CAP);
+
+        let record = ResponseRecord {
+            timestamp: "2024-01-01T00:00:00Z".into(),
+            request_ref: "demo/list users".into(),
+            method: "GET".into(),
+            url: "https://api.test/users".into(),
+            status: 200,
+            status_text: "OK".into(),
+            elapsed_ms: 12,
+            size_bytes: body.len() as u64,
+            headers: vec![("content-type".into(), "application/json".into())],
+            content_type: Some("application/json".into()),
+            body_kind: crate::model::BodyKind::Text,
+            body,
+            final_url: "https://api.test/users".into(),
+        };
+
+        let mut outcome = ScriptOutcome::default();
+        outcome.tests.push(crate::script::TestResult {
+            name: "ok".into(),
+            passed: true,
+            message: None,
+        });
+
+        app.start_request();
+        app.finish_request_with_script(record, outcome);
+
+        let cached = app
+            .cached_response_body()
+            .expect("JSON body should be cached");
+        let joined: String = cached
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("more items"));
+        assert!(joined.contains("\"next\": \"tail\""));
+
+        let msg = app.message().expect("note should be set");
+        assert!(msg.contains("collapsed"), "{msg}");
+        assert!(msg.contains("tests: 1/1 passed"), "{msg}");
     }
 
     #[test]

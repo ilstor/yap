@@ -70,7 +70,7 @@ The TUI uses a Postman-style layout with both **keyboard** and **mouse** support
   clickable `Save` button when dirty, and `Send ▸` button.
 - **Request tabs**: `1 Headers`, `2 Params`, `3 Body`, and `4 Resolved` (live preview of
   the exact request that will be sent).
-- **Response pane**: status, latency, size, pretty-printed JSON `Body`, and `Headers` tab.
+- **Response pane**: status, latency, size, pretty-printed JSON `Body` (large arrays are collapsed by element budget — up to 500 items per array, 5,000 total — with key order preserved), and `Headers` tab.
 
 ### Keyboard shortcuts
 
@@ -141,7 +141,7 @@ omitted; if ambiguous, `yap` lists the matching candidates.
 | `-i, --include-headers` | show response headers |
 | `-Q, --quiet` | status line only |
 | `--json` | machine-readable response record |
-| `--out <file>` | write the raw response body (binary bodies are not printed) |
+| `--out <file>` | write the full raw response body (binary bodies are not printed; escape hatch for TTY-collapsed JSON arrays) |
 | `--no-history` | do not record this response |
 | `--check-status` | exit non-zero on 4xx/5xx (off by default, like curl) |
 
