@@ -1,6 +1,6 @@
 //! Application state and key handling for the Postman-style TUI — no drawing here.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -13,6 +13,7 @@ use crate::engine::{self, PreparedRequest};
 use crate::fmt;
 use crate::http_file::{BodyFile, EnvEntry, HttpEnv};
 use crate::model::{Auth, Body, BodyLang, Environment, Header, RequestDef, ResponseRecord};
+use crate::script::{self, ScriptOutcome};
 use crate::store::Store;
 use crate::workspace::{TargetIndex, Workspace};
 
@@ -39,14 +40,20 @@ pub enum RequestTab {
     Headers,
     Params,
     Body,
+    Pre,
+    Post,
+    Global,
     Resolved,
 }
 
 impl RequestTab {
-    pub const ALL: [RequestTab; 4] = [
+    pub const ALL: [RequestTab; 7] = [
         RequestTab::Headers,
         RequestTab::Params,
         RequestTab::Body,
+        RequestTab::Pre,
+        RequestTab::Post,
+        RequestTab::Global,
         RequestTab::Resolved,
     ];
 
@@ -54,7 +61,10 @@ impl RequestTab {
         match self {
             Self::Headers => Self::Params,
             Self::Params => Self::Body,
-            Self::Body => Self::Resolved,
+            Self::Body => Self::Pre,
+            Self::Pre => Self::Post,
+            Self::Post => Self::Global,
+            Self::Global => Self::Resolved,
             Self::Resolved => Self::Headers,
         }
     }
@@ -64,7 +74,10 @@ impl RequestTab {
             Self::Headers => Self::Resolved,
             Self::Params => Self::Headers,
             Self::Body => Self::Params,
-            Self::Resolved => Self::Body,
+            Self::Pre => Self::Body,
+            Self::Post => Self::Pre,
+            Self::Global => Self::Post,
+            Self::Resolved => Self::Global,
         }
     }
 }
@@ -74,13 +87,15 @@ impl RequestTab {
 pub enum ResponseTab {
     Body,
     Headers,
+    Tests,
 }
 
 impl ResponseTab {
     pub fn toggle(self) -> Self {
         match self {
             Self::Body => Self::Headers,
-            Self::Headers => Self::Body,
+            Self::Headers => Self::Tests,
+            Self::Tests => Self::Body,
         }
     }
 }
@@ -99,6 +114,15 @@ pub enum KvTarget {
     Param,
 }
 
+/// Which multi-line text buffer is being edited in `EditMode::Body`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextTarget {
+    Body,
+    Pre,
+    Post,
+    Global,
+}
+
 /// Active inline editing mode inside the TUI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditMode {
@@ -114,10 +138,26 @@ pub enum EditMode {
         cursor: usize,
     },
     Body {
+        target: TextTarget,
         lines: Vec<String>,
         row: usize,
         col: usize,
     },
+}
+
+/// Everything the background worker needs to run global/pre scripts, prepare,
+/// send the HTTP request, and run post-response scripts.
+#[derive(Debug, Clone)]
+pub struct RunJob {
+    pub source_ref: String,
+    pub request: RequestDef,
+    pub render_body: bool,
+    pub env: Environment,
+    pub globals: BTreeMap<String, String>,
+    pub base_dir: Option<PathBuf>,
+    pub global_scripts: Vec<String>,
+    pub pre_scripts: Vec<String>,
+    pub post_scripts: Vec<String>,
 }
 
 /// One request loaded from either a JetBrains `.http` workspace or legacy store.
@@ -131,6 +171,8 @@ pub struct Entry {
     pub request: RequestDef,
     pub workspace_target: Option<TargetIndex>,
     pub body_file: Option<BodyFile>,
+    pub pre_scripts: Vec<String>,
+    pub post_scripts: Vec<String>,
     pub script_count: usize,
 }
 
@@ -354,8 +396,10 @@ pub struct App {
     env_index: Option<usize>,
     env: Environment,
     env_entries: Vec<EnvEntry>,
-    /// Effective environment for the currently selected request (selected env + file-level `@var`s).
+    /// Effective environment for the currently selected request (env + shared `@var`s + current file `@var`s + session globals).
     resolved_env: Environment,
+    /// TUI session-only runtime globals shared across all `.http` files (`client.global`).
+    session_globals: BTreeMap<String, String>,
 
     env_picker_open: bool,
     /// 0 = `(none)`, 1..=N = `env_names[i - 1]`.
@@ -396,6 +440,7 @@ pub struct App {
     mouse_capture: bool,
 
     response: Option<ResponseRecord>,
+    script_outcome: Option<ScriptOutcome>,
     response_tab: ResponseTab,
     pending: bool,
     spinner: usize,
@@ -425,6 +470,8 @@ impl App {
                     request,
                     workspace_target: None,
                     body_file: None,
+                    pre_scripts: Vec::new(),
+                    post_scripts: Vec::new(),
                     script_count: 0,
                 });
             }
@@ -482,6 +529,8 @@ impl App {
                             request: ri,
                         }),
                         body_file: http_req.body_file.clone(),
+                        pre_scripts: http_req.pre_scripts.clone(),
+                        post_scripts: http_req.post_scripts.clone(),
                         script_count: http_req.pre_scripts.len() + http_req.post_scripts.len(),
                     });
                 }
@@ -527,6 +576,7 @@ impl App {
             env: Environment::default(),
             env_entries: Vec::new(),
             resolved_env: Environment::default(),
+            session_globals: BTreeMap::new(),
             env_picker_open: false,
             env_picker_cursor: env_index.map_or(0, |i| i + 1),
             env_picker_reveal_secrets: false,
@@ -557,6 +607,7 @@ impl App {
             editor_requested: false,
             mouse_capture: true,
             response: None,
+            script_outcome: None,
             response_tab: ResponseTab::Body,
             pending: false,
             spinner: 0,
@@ -601,6 +652,8 @@ impl App {
                             request,
                             workspace_target: None,
                             body_file: None,
+                            pre_scripts: Vec::new(),
+                            post_scripts: Vec::new(),
                             script_count: 0,
                         });
                     }
@@ -1745,30 +1798,95 @@ impl App {
         &self.resolved_env
     }
 
-    fn resolve_env_for_entry(&self, entry: &Entry) -> Environment {
+    pub fn session_globals(&self) -> &BTreeMap<String, String> {
+        &self.session_globals
+    }
+
+    pub fn script_outcome(&self) -> Option<&ScriptOutcome> {
+        self.script_outcome.as_ref()
+    }
+
+    pub fn clear_session_globals(&mut self) {
+        self.session_globals.clear();
+        self.recompute_prepared();
+        self.note("session globals cleared");
+    }
+
+    /// Top-level `@var = value` declarations and `< {% ... %}` global JS setup
+    /// blocks for the currently selected `.http` file.
+    pub fn current_file_global_setup(&self) -> (Vec<(String, String)>, Vec<String>) {
+        let Some(entry) = self.selected_entry() else {
+            return (Vec::new(), Vec::new());
+        };
         match (&self.source, entry.workspace_target) {
+            (Source::Workspace(ws), Some(ti)) => {
+                let parsed = &ws.file(ti).parsed;
+                (parsed.variables.clone(), parsed.global_scripts.clone())
+            }
+            _ => (Vec::new(), Vec::new()),
+        }
+    }
+
+    fn resolve_env_for_entry(&self, entry: &Entry) -> Environment {
+        let mut env = match (&self.source, entry.workspace_target) {
             (Source::Workspace(ws), Some(idx)) => {
-                let file_vars = ws.file_variables(idx);
+                let current_path = &ws.file(idx).path;
                 let base = match self.env_name() {
                     Some(name) => ws
-                        .envs_for_file(&ws.file(idx).path)
+                        .envs_for_file(current_path)
                         .ok()
                         .and_then(|set| set.get(name).cloned())
                         .unwrap_or_default(),
                     None => HttpEnv::default(),
                 };
-                base.to_environment_with_file_vars(&file_vars)
+                let mut merged = base.to_environment();
+                // 1. Share top-level `@var`s from all other `.http` files in the workspace.
+                for col in &ws.collections {
+                    for file in &col.files {
+                        if &file.path == current_path {
+                            continue;
+                        }
+                        for (k, v) in &file.parsed.variables {
+                            merged.set(k, v);
+                        }
+                    }
+                }
+                // 2. Current file's `@var`s always win on collision.
+                for (k, v) in ws.file_variables(idx) {
+                    merged.set(&k, &v);
+                }
+                merged
             }
             _ => self.env.clone(),
+        };
+        // 3. TUI session runtime globals (`client.global.set(...)`) override static defaults.
+        for (k, v) in &self.session_globals {
+            env.set(k, v);
         }
+        env
     }
 
     fn prepare_entry(&self, entry: &Entry) -> Result<PreparedRequest, String> {
-        match (&self.source, entry.workspace_target) {
-            (Source::Workspace(ws), Some(idx)) => ws
-                .prepare_edited_request(idx, &entry.request, self.env_name())
-                .map_err(|err| err.to_string()),
-            _ => engine::prepare(&entry.request, &self.env).map_err(|err| err.to_string()),
+        let env = self.resolve_env_for_entry(entry);
+        let mut req = entry.request.clone();
+        let mut render_body = true;
+        if req.body.is_none()
+            && let Some(body_file) = &entry.body_file
+        {
+            match entry.read_body_file_preview() {
+                Some(Ok(content)) => {
+                    let lang = infer_body_lang(&req, &content);
+                    req.body = Some(Body { lang, content });
+                    render_body = body_file.resolve_variables;
+                }
+                Some(Err(err)) => return Err(err),
+                None => {}
+            }
+        }
+        if render_body {
+            engine::prepare(&req, &env).map_err(|err| err.to_string())
+        } else {
+            engine::prepare_raw_body(&req, &env).map_err(|err| err.to_string())
         }
     }
 
@@ -1910,7 +2028,11 @@ impl App {
                         (self.param_cursor as isize + delta).clamp(0, (len - 1) as isize) as usize;
                 }
             }
-            RequestTab::Body | RequestTab::Resolved => self.scroll_focused(delta),
+            RequestTab::Body
+            | RequestTab::Pre
+            | RequestTab::Post
+            | RequestTab::Global
+            | RequestTab::Resolved => self.scroll_focused(delta),
         }
     }
 
@@ -1988,8 +2110,11 @@ impl App {
                 };
             }
             RequestTab::Body => self.start_body_edit(),
+            RequestTab::Pre => self.start_text_edit(TextTarget::Pre),
+            RequestTab::Post => self.start_text_edit(TextTarget::Post),
+            RequestTab::Global => self.start_text_edit(TextTarget::Global),
             RequestTab::Resolved => {
-                self.note("switch to Headers (1), Params (2), or Body (3) to edit");
+                self.note("switch to Headers (1), Params (2), Body (3), Pre (4), Post (5), or Global (6) to edit");
             }
         }
     }
@@ -2042,8 +2167,11 @@ impl App {
                 };
             }
             RequestTab::Body => self.start_body_edit(),
+            RequestTab::Pre => self.start_text_edit(TextTarget::Pre),
+            RequestTab::Post => self.start_text_edit(TextTarget::Post),
+            RequestTab::Global => self.start_text_edit(TextTarget::Global),
             RequestTab::Resolved => {
-                self.note("switch to Headers (1), Params (2), or Body (3) to edit — or u for URL");
+                self.note("switch to Headers (1), Params (2), Body (3), Pre (4), Post (5), or Global (6) to edit — or u for URL");
             }
         }
     }
@@ -2078,7 +2206,11 @@ impl App {
                 self.recompute_prepared();
                 self.note("param removed");
             }
-            RequestTab::Body | RequestTab::Resolved => {}
+            RequestTab::Body
+            | RequestTab::Pre
+            | RequestTab::Post
+            | RequestTab::Global
+            | RequestTab::Resolved => {}
         }
     }
 
@@ -2096,10 +2228,53 @@ impl App {
     }
 
     fn start_body_edit(&mut self) {
+        self.start_text_edit(TextTarget::Body);
+    }
+
+    fn start_text_edit(&mut self, target: TextTarget) {
         let Some(entry) = self.selected_entry() else {
             return;
         };
-        let initial = Self::initial_body_text(entry);
+        let initial = match target {
+            TextTarget::Body => Self::initial_body_text(entry),
+            TextTarget::Pre => {
+                let base_dir = entry.file_path.as_deref().and_then(|p| p.parent());
+                entry
+                    .pre_scripts
+                    .iter()
+                    .filter_map(|s| script::extract_script_source(s, base_dir).ok())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            }
+            TextTarget::Post => {
+                let base_dir = entry.file_path.as_deref().and_then(|p| p.parent());
+                entry
+                    .post_scripts
+                    .iter()
+                    .filter_map(|s| script::extract_script_source(s, base_dir).ok())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            }
+            TextTarget::Global => {
+                let (vars, scripts) = self.current_file_global_setup();
+                let base_dir = entry.file_path.as_deref().and_then(|p| p.parent());
+                let mut parts: Vec<String> = vars
+                    .iter()
+                    .map(|(k, v)| format!("@{k} = {v}"))
+                    .collect();
+                for s in &scripts {
+                    if let Ok(code) = script::extract_script_source(s, base_dir)
+                        && !code.trim().is_empty()
+                    {
+                        if !parts.is_empty() {
+                            parts.push(String::new());
+                        }
+                        parts.push(code);
+                    }
+                }
+                parts.join("\n")
+            }
+        };
         let lines: Vec<String> = if initial.is_empty() {
             vec![String::new()]
         } else {
@@ -2111,11 +2286,100 @@ impl App {
         };
         let row = lines.len().saturating_sub(1);
         let col = lines[row].chars().count();
-        self.request_tab = RequestTab::Body;
-        self.last_stored_tab = RequestTab::Body;
+        let tab = match target {
+            TextTarget::Body => RequestTab::Body,
+            TextTarget::Pre => RequestTab::Pre,
+            TextTarget::Post => RequestTab::Post,
+            TextTarget::Global => RequestTab::Global,
+        };
+        self.request_tab = tab;
+        self.last_stored_tab = tab;
         self.focus = Pane::Request;
-        self.edit = EditMode::Body { lines, row, col };
+        self.edit = EditMode::Body {
+            target,
+            lines,
+            row,
+            col,
+        };
         self.message = None;
+    }
+
+    fn commit_text_edit(&mut self, target: TextTarget, content: String, note: &str) {
+        match target {
+            TextTarget::Body => self.commit_body_text(content, note),
+            TextTarget::Pre => {
+                let Some(idx) = self.selected_entry_index() else {
+                    return;
+                };
+                let wrapped = script::wrap_inline_script('<', &content);
+                self.entries[idx].pre_scripts = if wrapped.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![wrapped]
+                };
+                self.entries[idx].script_count =
+                    self.entries[idx].pre_scripts.len() + self.entries[idx].post_scripts.len();
+                self.mark_dirty(idx);
+                self.note("pre-request script updated");
+            }
+            TextTarget::Post => {
+                let Some(idx) = self.selected_entry_index() else {
+                    return;
+                };
+                let wrapped = script::wrap_inline_script('>', &content);
+                self.entries[idx].post_scripts = if wrapped.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![wrapped]
+                };
+                self.entries[idx].script_count =
+                    self.entries[idx].pre_scripts.len() + self.entries[idx].post_scripts.len();
+                self.mark_dirty(idx);
+                self.note("post-response script updated");
+            }
+            TextTarget::Global => {
+                let Some(idx) = self.selected_entry_index() else {
+                    return;
+                };
+                let Some(target_idx) = self.entries[idx].workspace_target else {
+                    self.note("global file setup is only supported in .http workspaces");
+                    return;
+                };
+                let mut vars: Vec<(String, String)> = Vec::new();
+                let mut js_lines: Vec<String> = Vec::new();
+                for line in content.lines() {
+                    let trimmed = line.trim();
+                    if js_lines.is_empty()
+                        && let Some(rest) = trimmed.strip_prefix('@')
+                        && let Some((k, v)) = rest.split_once('=')
+                        && !k.trim().is_empty()
+                    {
+                        vars.push((k.trim().to_string(), v.trim().to_string()));
+                        continue;
+                    }
+                    if js_lines.is_empty() && trimmed.is_empty() {
+                        continue;
+                    }
+                    js_lines.push(line.to_string());
+                }
+                let js_code = js_lines.join("\n");
+                let wrapped = script::wrap_inline_script('<', &js_code);
+                let scripts = if wrapped.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![wrapped]
+                };
+                if let Source::Workspace(ws) = &mut self.source {
+                    match ws.save_file_preamble(target_idx, &vars, &scripts) {
+                        Ok(_) => {
+                            self.recompute_prepared();
+                            self.note("global setup saved");
+                        }
+                        Err(err) => self.note(&format!("save failed: {err}")),
+                    }
+                }
+            }
+        }
     }
 
     fn commit_body_text(&mut self, content: String, note: &str) {
@@ -2188,12 +2452,14 @@ impl App {
             return false;
         };
         let updated = entry.request.clone();
+        let pre_scripts = entry.pre_scripts.clone();
+        let post_scripts = entry.post_scripts.clone();
         let collection_name = entry.collection.clone();
         let target = entry.workspace_target;
 
         match (&mut self.source, target) {
             (Source::Workspace(ws), Some(target_idx)) => {
-                match ws.save_request(target_idx, &updated) {
+                match ws.save_request_full(target_idx, &updated, &pre_scripts, &post_scripts) {
                     Ok(path) => {
                         if updated.body.is_some() {
                             self.entries[idx].body_file = None;
@@ -2347,6 +2613,57 @@ impl App {
         }
     }
 
+    /// Take a complete [`RunJob`] (global setup scripts, pre-request scripts,
+    /// request, environment, session globals, and post-response scripts) to
+    /// execute on the background worker thread.
+    pub fn take_run_job(&mut self) -> Option<RunJob> {
+        if !self.run_requested {
+            return None;
+        }
+        self.run_requested = false;
+        self.flush_dirty_quietly();
+        let source_ref = self.selected_ref()?;
+        let entry = self.selected_entry()?.clone();
+        let env = self.resolve_env_for_entry(&entry);
+        let (_, global_scripts) = self.current_file_global_setup();
+        let base_dir = entry
+            .file_path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(PathBuf::from);
+
+        let mut request = entry.request.clone();
+        let mut render_body = true;
+        if request.body.is_none()
+            && let Some(body_file) = &entry.body_file
+        {
+            match entry.read_body_file_preview() {
+                Some(Ok(content)) => {
+                    let lang = infer_body_lang(&request, &content);
+                    request.body = Some(Body { lang, content });
+                    render_body = body_file.resolve_variables;
+                }
+                Some(Err(err)) => {
+                    self.note(&err);
+                    return None;
+                }
+                None => {}
+            }
+        }
+
+        Some(RunJob {
+            source_ref,
+            request,
+            render_body,
+            env,
+            globals: self.session_globals.clone(),
+            base_dir,
+            global_scripts,
+            pre_scripts: entry.pre_scripts,
+            post_scripts: entry.post_scripts,
+        })
+    }
+
     pub fn start_request(&mut self) {
         self.pending = true;
     }
@@ -2369,6 +2686,33 @@ impl App {
         self.response = Some(record);
         self.response_scroll = 0;
         self.focus = Pane::Response;
+    }
+
+    /// Finish a request that also ran pre/post JS scripts: merge updated
+    /// session globals, record test/log output, and refresh variable highlights.
+    pub fn finish_request_with_script(
+        &mut self,
+        record: ResponseRecord,
+        outcome: ScriptOutcome,
+    ) {
+        self.session_globals = outcome.globals.clone();
+        let summary = if !outcome.errors.is_empty() {
+            Some(format!("script error: {}", outcome.errors[0]))
+        } else if !outcome.tests.is_empty() {
+            Some(format!(
+                "tests: {}/{} passed",
+                outcome.passed_count(),
+                outcome.tests.len()
+            ))
+        } else {
+            None
+        };
+        self.script_outcome = Some(outcome);
+        self.finish_request(record);
+        self.recompute_prepared();
+        if let Some(msg) = summary {
+            self.note(&msg);
+        }
     }
 
     pub fn fail_request(&mut self, error: &str) {
@@ -2510,11 +2854,14 @@ impl App {
                 self.open_add_dialog();
             }
 
-            // Direct Postman request tabs (1–4) and [ / ] tab cycling.
+            // Direct Postman request tabs (1–7) and [ / ] tab cycling.
             KeyCode::Char('1') => self.set_request_tab(RequestTab::Headers),
             KeyCode::Char('2') => self.set_request_tab(RequestTab::Params),
             KeyCode::Char('3') => self.set_request_tab(RequestTab::Body),
-            KeyCode::Char('4') => self.set_request_tab(RequestTab::Resolved),
+            KeyCode::Char('4') => self.set_request_tab(RequestTab::Pre),
+            KeyCode::Char('5') => self.set_request_tab(RequestTab::Post),
+            KeyCode::Char('6') => self.set_request_tab(RequestTab::Global),
+            KeyCode::Char('7') => self.set_request_tab(RequestTab::Resolved),
             KeyCode::Char('[') => self.set_request_tab(self.request_tab.prev()),
             KeyCode::Char(']') => self.set_request_tab(self.request_tab.next()),
             KeyCode::Char('p') => self.toggle_view(),
@@ -2769,6 +3116,7 @@ impl App {
                     lines,
                     row: ed_row,
                     col: ed_col,
+                    ..
                 } => {
                     if rect_contains(hit.request_area, col, row) {
                         if rect_contains(hit.body_editor_inner, col, row) && !lines.is_empty() {
@@ -2792,8 +3140,8 @@ impl App {
                 return;
             }
             let mode = std::mem::replace(&mut self.edit, EditMode::None);
-            if let EditMode::Body { lines, .. } = mode {
-                self.commit_body_text(lines.join("\n"), "body updated (press Ctrl+S to save)");
+            if let EditMode::Body { target, lines, .. } = mode {
+                self.commit_text_edit(target, lines.join("\n"), "body updated");
             }
         }
 
@@ -2908,6 +3256,27 @@ impl App {
                             self.start_body_edit();
                         }
                     }
+                    RequestTab::Pre => {
+                        let is_empty = self
+                            .selected_entry()
+                            .is_some_and(|e| e.pre_scripts.is_empty());
+                        if was_focused || (is_empty && clicked_row == 0) {
+                            self.start_text_edit(TextTarget::Pre);
+                        }
+                    }
+                    RequestTab::Post => {
+                        let is_empty = self
+                            .selected_entry()
+                            .is_some_and(|e| e.post_scripts.is_empty());
+                        if was_focused || (is_empty && clicked_row == 0) {
+                            self.start_text_edit(TextTarget::Post);
+                        }
+                    }
+                    RequestTab::Global => {
+                        if was_focused || clicked_row == 0 {
+                            self.start_text_edit(TextTarget::Global);
+                        }
+                    }
                     RequestTab::Resolved => {}
                 }
             }
@@ -2936,6 +3305,7 @@ impl App {
                 lines,
                 row: ed_row,
                 col: ed_col,
+                ..
             } = &mut self.edit
         {
             if !lines.is_empty() {
@@ -2950,7 +3320,11 @@ impl App {
         } else if rect_contains(hit.request_area, col, row) {
             match self.request_tab {
                 RequestTab::Headers | RequestTab::Params => self.navigate_request_pane(dir),
-                RequestTab::Body | RequestTab::Resolved => {
+                RequestTab::Body
+                | RequestTab::Pre
+                | RequestTab::Post
+                | RequestTab::Global
+                | RequestTab::Resolved => {
                     let delta = (dir * 3).clamp(i16::MIN as isize, i16::MAX as isize) as i16;
                     let cur = self.request_scroll.min(hit.request_max_scroll);
                     self.request_scroll = cur
@@ -3002,8 +3376,8 @@ impl App {
                 }
                 true
             }
-            EditMode::Body { lines, .. } => {
-                self.commit_body_text(lines.join("\n"), "body updated");
+            EditMode::Body { target, lines, .. } => {
+                self.commit_text_edit(target, lines.join("\n"), "body updated");
                 true
             }
         }
@@ -3078,17 +3452,25 @@ impl App {
                     self.edit = mode;
                 }
             },
-            EditMode::Body { lines, row, col } => {
+            EditMode::Body {
+                target,
+                lines,
+                row,
+                col,
+            } => {
+                let target = *target;
                 if code == KeyCode::Char('s') && modifiers.contains(KeyModifiers::CONTROL) {
                     let content = lines.join("\n");
-                    self.commit_body_text(content, "body updated");
-                    self.save_selected();
+                    self.commit_text_edit(target, content, "body updated");
+                    if target != TextTarget::Global {
+                        self.save_selected();
+                    }
                     return;
                 }
                 match code {
                     KeyCode::Esc => {
                         let content = lines.join("\n");
-                        self.commit_body_text(content, "body updated");
+                        self.commit_text_edit(target, content, "body updated");
                         return;
                     }
                     KeyCode::Enter => {
@@ -3152,7 +3534,7 @@ impl App {
                     KeyCode::End => *col = lines[*row].chars().count(),
                     KeyCode::Tab | KeyCode::BackTab => {
                         let content = lines.join("\n");
-                        self.commit_body_text(content, "body updated");
+                        self.commit_text_edit(target, content, "body updated");
                         if code == KeyCode::Tab {
                             self.next_focus();
                         } else {
