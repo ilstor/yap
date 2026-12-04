@@ -11,9 +11,10 @@ license = "MIT"
 # native-tls uses the OS stack (Schannel on Windows, Security.framework on macOS,
 # OpenSSL on Linux), rustls is self-contained but pulls in aws-lc-sys, which
 # needs a working C compiler.
-default = ["tls-native"]
+default = ["tls-native", "js"]
 tls-native = ["reqwest/native-tls"]
 tls-rustls = ["reqwest/rustls"]
+js = ["dep:boa_engine"]
 
 [dependencies]
 anyhow = "1"
@@ -29,6 +30,7 @@ dirs = "6"
 owo-colors = "4"
 base64 = "0.22"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
+boa_engine = { version = "0.21", optional = true }
 
 [dev-dependencies]
 assert_cmd = "2"
