@@ -25,6 +25,7 @@ use ratatui::crossterm::event::{
 
 use crate::engine;
 use crate::model::ResponseRecord;
+use crate::script::{self, ScriptOutcome};
 use crate::store::Store;
 use crate::workspace::Workspace;
 
@@ -38,7 +39,10 @@ pub struct UiOptions {
 
 /// Anything the background worker can come back with.
 enum WorkerMessage {
-    Done(Box<ResponseRecord>),
+    Done {
+        record: Box<ResponseRecord>,
+        script: ScriptOutcome,
+    },
     Failed(String),
 }
 
@@ -111,7 +115,9 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io
         // a response that arrived since the last frame
         if let Ok(message) = rx.try_recv() {
             match message {
-                WorkerMessage::Done(record) => app.finish_request(*record),
+                WorkerMessage::Done { record, script } => {
+                    app.finish_request_with_script(*record, script)
+                }
                 WorkerMessage::Failed(error) => app.fail_request(&error),
             }
             worker = None;
@@ -121,16 +127,55 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io
             app.advance_spinner();
         }
 
-        // ask to run: prepare here (it is pure and can fail on a missing
-        // variable), send on a worker so the interface stays responsive
-        if let Some((prepared, source)) = app.take_run_request() {
+        // ask to run: execute global setup + pre-request scripts, prepare, send,
+        // and execute post-response scripts on a background worker thread.
+        if let Some(job) = app.take_run_job() {
             if worker.is_some() {
                 app.note("a request is already running; yap cannot cancel one yet");
             } else {
                 let tx = tx.clone();
                 worker = Some(thread::spawn(move || {
-                    let message = match engine::send(&prepared, &source) {
-                        Ok(executed) => WorkerMessage::Done(Box::new(executed.record)),
+                    let mut pre_outcome = script::run_pre_scripts(
+                        &job.global_scripts,
+                        &job.pre_scripts,
+                        job.base_dir.as_deref(),
+                        &job.env,
+                        &job.globals,
+                        &job.request,
+                    );
+
+                    let mut eff_env = job.env.clone();
+                    for (k, v) in &pre_outcome.globals {
+                        eff_env.set(k, v);
+                    }
+                    for (k, v) in &pre_outcome.request_vars {
+                        eff_env.set(k, v);
+                    }
+
+                    let prepared = if job.render_body {
+                        engine::prepare(&job.request, &eff_env)
+                    } else {
+                        engine::prepare_raw_body(&job.request, &eff_env)
+                    };
+
+                    let message = match prepared {
+                        Ok(prepared) => match engine::send(&prepared, &job.source_ref) {
+                            Ok(executed) => {
+                                let post_outcome = script::run_post_scripts(
+                                    &job.post_scripts,
+                                    job.base_dir.as_deref(),
+                                    &eff_env,
+                                    &pre_outcome.globals,
+                                    &executed.record,
+                                );
+                                pre_outcome.merge_post(post_outcome);
+                                WorkerMessage::Done {
+                                    record: Box::new(executed.record),
+                                    script: pre_outcome,
+                                }
+                            }
+                            Err(error) => WorkerMessage::Failed(error.to_string()),
+                        },
                         Err(error) => WorkerMessage::Failed(error.to_string()),
                     };
                     let _ = tx.send(message);
