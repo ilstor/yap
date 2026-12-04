@@ -5,11 +5,13 @@ use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use super::app::{
     AddKind, AddModalHitMap, AddStep, App, EditMode, Entry, EnvModalHitMap, HitMap, KvTarget,
-    METHODS, MethodModalHitMap, Pane, RequestTab, ResponseTab, RowKind, ThemeModalHitMap,
+    METHODS, MethodModalHitMap, Pane, RequestTab, ResponseTab, RowKind, TextTarget,
+    ThemeModalHitMap,
 };
 use super::theme::{Theme, ThemePalette};
 use crate::fmt;
 use crate::model::{Auth, AuthLocation, BodyKind, BodyLang, Environment, ResponseRecord};
+use crate::script;
 use crate::template::{self, VarStatus};
 
 pub fn draw(frame: &mut Frame, app: &App) -> HitMap {
@@ -366,11 +368,7 @@ fn draw_url_bar(
         return;
     }
 
-    let title = if entry.script_count > 0 {
-        format!("{breadcrumb}{dirty_mark} (scripts ignored)")
-    } else {
-        format!("{breadcrumb}{dirty_mark}")
-    };
+    let title = format!("{breadcrumb}{dirty_mark}");
 
     let method = entry.request.method.as_str();
     let method_badge_text = format!(" {method} ");
@@ -529,11 +527,32 @@ fn draw_request(
         "3 Body".to_string()
     };
 
+    let pre_label = if entry.pre_scripts.is_empty() {
+        "4 Pre".to_string()
+    } else {
+        "4 Pre •".to_string()
+    };
+    let post_label = if entry.post_scripts.is_empty() {
+        "5 Post".to_string()
+    } else {
+        "5 Post •".to_string()
+    };
+    let (g_vars, g_scripts) = app.current_file_global_setup();
+    let global_label = if g_vars.is_empty() && g_scripts.is_empty() && app.session_globals().is_empty()
+    {
+        "6 Global".to_string()
+    } else {
+        "6 Global •".to_string()
+    };
+
     let tab_labels = [
         (RequestTab::Headers, format!("1 Headers ({header_count})")),
         (RequestTab::Params, format!("2 Params ({param_count})")),
         (RequestTab::Body, body_label),
-        (RequestTab::Resolved, "4 Resolved".to_string()),
+        (RequestTab::Pre, pre_label),
+        (RequestTab::Post, post_label),
+        (RequestTab::Global, global_label),
+        (RequestTab::Resolved, "7 Resolved".to_string()),
     ];
 
     let mut title_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
@@ -583,8 +602,20 @@ fn draw_request(
 
     let env = app.effective_env();
 
-    // Inline multi-line Body editor mode.
-    if let EditMode::Body { lines, row, col } = app.edit_mode() {
+    // Inline multi-line Body / Pre / Post / Global editor mode.
+    if let EditMode::Body {
+        target,
+        lines,
+        row,
+        col,
+    } = app.edit_mode()
+    {
+        let badge = match target {
+            TextTarget::Body => " EDIT BODY ",
+            TextTarget::Pre => " EDIT PRE ",
+            TextTarget::Post => " EDIT POST ",
+            TextTarget::Global => " EDIT GLOBAL ",
+        };
         let [editor_area, hint_area] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
         let editor_height = editor_area.height as usize;
@@ -617,7 +648,7 @@ fn draw_request(
         );
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(" EDIT BODY ", palette.edit_badge),
+                Span::styled(badge, palette.edit_badge),
                 Span::raw(" "),
                 Span::styled("Esc", palette.key_hint),
                 Span::raw(" apply  "),
@@ -656,6 +687,25 @@ fn draw_request(
             (render_request_params(entry, cursor, env, palette), cursor)
         }
         RequestTab::Body => (render_request_body(entry, env, palette), None),
+        RequestTab::Pre => (
+            render_request_script(
+                entry,
+                &entry.pre_scripts,
+                "(no pre-request JS — click or press Enter to add)",
+                palette,
+            ),
+            None,
+        ),
+        RequestTab::Post => (
+            render_request_script(
+                entry,
+                &entry.post_scripts,
+                "(no post-response JS — click or press Enter to add)",
+                palette,
+            ),
+            None,
+        ),
+        RequestTab::Global => (render_request_global(app, palette), None),
         RequestTab::Resolved => (render_request_resolved(app, palette), None),
     };
 
@@ -890,6 +940,93 @@ fn render_request_body(
         .collect()
 }
 
+fn render_request_script(
+    entry: &Entry,
+    scripts: &[String],
+    empty_msg: &str,
+    palette: &ThemePalette,
+) -> Vec<Line<'static>> {
+    if scripts.is_empty() {
+        return vec![Line::from(empty_msg.to_string()).style(palette.muted)];
+    }
+    let base_dir = entry.file_path.as_deref().and_then(|p| p.parent());
+    let mut lines = Vec::new();
+    for (idx, raw) in scripts.iter().enumerate() {
+        if idx > 0 {
+            lines.push(Line::from(""));
+        }
+        match script::extract_script_source(raw, base_dir) {
+            Ok(code) => {
+                for l in code.lines() {
+                    lines.push(Line::from(l.to_string()));
+                }
+            }
+            Err(err) => {
+                lines.push(Line::from(err).style(palette.error));
+            }
+        }
+    }
+    lines
+}
+
+fn render_request_global(app: &App, palette: &ThemePalette) -> Vec<Line<'static>> {
+    let (vars, scripts) = app.current_file_global_setup();
+    let session = app.session_globals();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    if vars.is_empty() && scripts.is_empty() {
+        lines.push(
+            Line::from("(no file global @vars or setup JS — click or press Enter to edit)")
+                .style(palette.muted),
+        );
+    } else {
+        if !vars.is_empty() {
+            lines.push(Line::from("file @variables").style(palette.muted));
+            for (k, v) in &vars {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("@{k}"), palette.kv_key),
+                    Span::styled(" = ", palette.muted),
+                    Span::raw(v.clone()),
+                ]));
+            }
+        }
+        if !scripts.is_empty() {
+            if !lines.is_empty() {
+                lines.push(Line::from(""));
+            }
+            lines.push(Line::from("global setup JS").style(palette.muted));
+            let base_dir = app
+                .selected_entry()
+                .and_then(|e| e.file_path.as_deref())
+                .and_then(|p| p.parent());
+            for raw in &scripts {
+                match script::extract_script_source(raw, base_dir) {
+                    Ok(code) => {
+                        for l in code.lines() {
+                            lines.push(Line::from(l.to_string()));
+                        }
+                    }
+                    Err(err) => lines.push(Line::from(err).style(palette.error)),
+                }
+            }
+        }
+    }
+
+    if !session.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from("session globals (client.global)").style(palette.muted));
+        for (k, v) in session {
+            lines.push(Line::from(vec![
+                Span::styled(k.clone(), palette.kv_key),
+                Span::styled(" = ", palette.muted),
+                Span::raw(v.clone()),
+            ]));
+        }
+    }
+
+    lines
+}
+
 fn render_request_resolved(app: &App, palette: &ThemePalette) -> Vec<Line<'static>> {
     match app.prepared() {
         Some(Err(error)) => vec![
@@ -985,6 +1122,13 @@ fn draw_response(
     let body_tab_text = " Body ";
     let sep_text = " │ ";
     let hdr_tab_text = format!(" Headers ({}) ", record.headers.len());
+    let tests_tab_text = match app.script_outcome() {
+        Some(out) if !out.tests.is_empty() => {
+            format!(" Tests ({}/{}) ", out.passed_count(), out.tests.len())
+        }
+        Some(out) if !out.logs.is_empty() || !out.errors.is_empty() => " Tests • ".to_string(),
+        _ => " Tests ".to_string(),
+    };
 
     let mut tab_x = area.x.saturating_add(1);
     tab_x = tab_x
@@ -1021,6 +1165,22 @@ fn draw_response(
             ResponseTab::Headers,
         ));
     }
+    tab_x = tab_x
+        .saturating_add(hdr_w)
+        .saturating_add(sep_text.chars().count() as u16);
+
+    let tests_w = tests_tab_text.chars().count() as u16;
+    if tab_x < max_x {
+        hit.response_tabs.push((
+            Rect {
+                x: tab_x,
+                y: area.y,
+                width: tests_w.min(max_x.saturating_sub(tab_x)),
+                height: 1,
+            },
+            ResponseTab::Tests,
+        ));
+    }
 
     let body_tab_style = if app.response_tab() == ResponseTab::Body {
         palette.tab_active
@@ -1028,6 +1188,11 @@ fn draw_response(
         palette.tab_inactive
     };
     let hdr_tab_style = if app.response_tab() == ResponseTab::Headers {
+        palette.tab_active
+    } else {
+        palette.tab_inactive
+    };
+    let tests_tab_style = if app.response_tab() == ResponseTab::Tests {
         palette.tab_active
     } else {
         palette.tab_inactive
@@ -1040,6 +1205,8 @@ fn draw_response(
         Span::styled(body_tab_text, body_tab_style),
         Span::styled(sep_text, palette.muted),
         Span::styled(hdr_tab_text, hdr_tab_style),
+        Span::styled(sep_text, palette.muted),
+        Span::styled(tests_tab_text, tests_tab_style),
         Span::raw(" "),
     ];
 
@@ -1082,6 +1249,51 @@ fn draw_response(
                 None,
                 palette,
             ));
+        }
+        ResponseTab::Tests => {
+            if let Some(outcome) = app.script_outcome()
+                && outcome.has_activity()
+            {
+                for test in &outcome.tests {
+                    if test.passed {
+                        lines.push(Line::from(vec![
+                            Span::styled("✓ ", palette.env_active),
+                            Span::raw(test.name.clone()),
+                        ]));
+                    } else {
+                        let mut spans = vec![
+                            Span::styled("✗ ", palette.error_bold),
+                            Span::styled(test.name.clone(), palette.error_bold),
+                        ];
+                        if let Some(msg) = &test.message {
+                            spans.push(Span::styled(format!(" — {msg}"), palette.error));
+                        }
+                        lines.push(Line::from(spans));
+                    }
+                }
+                if !outcome.logs.is_empty() {
+                    if !lines.is_empty() {
+                        lines.push(Line::from(""));
+                    }
+                    lines.push(Line::from("console").style(palette.muted));
+                    for log in &outcome.logs {
+                        lines.push(Line::from(format!("  {log}")));
+                    }
+                }
+                if !outcome.errors.is_empty() {
+                    if !lines.is_empty() {
+                        lines.push(Line::from(""));
+                    }
+                    lines.push(Line::from("errors").style(palette.error_bold));
+                    for err in &outcome.errors {
+                        lines.push(Line::from(format!("  {err}")).style(palette.error));
+                    }
+                }
+            } else {
+                lines.push(
+                    Line::from("(no script tests or console output)").style(palette.muted),
+                );
+            }
         }
     }
 
@@ -1855,7 +2067,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, palette: &ThemePalette)
         Line::from(vec![
             Span::styled(format!(" {pos} "), palette.muted),
             Span::styled("· ", palette.muted),
-            Span::styled("1-4", palette.key_hint),
+            Span::styled("1-7", palette.key_hint),
             Span::raw(" tabs  "),
             Span::styled("m/u/a/i/b", palette.key_hint),
             Span::raw(" edit  "),
@@ -2947,5 +3159,87 @@ mod tests {
         assert_eq!(app.request_scroll(), hit.request_max_scroll - 1);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn shared_file_vars_current_file_wins_and_pre_post_global_tests_tabs_render() {
+        let root = std::env::temp_dir().join(format!("yap-ui-js-tabs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::write(
+            root.join("a/one.http"),
+            "@shared = from-a\n@collide = from-a\n\n### One\nGET https://api.test/one\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("b/two.http"),
+            "@collide = from-b\n\n< {%\n    client.global.set('boot', 'yes');\n%}\n\n### Two\nGET https://api.test/{{shared}}/{{collide}}\n\n> {%\n    client.test('ok', () => client.assert(response.status === 200));\n%}\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(&root).unwrap();
+        let mut app = App::load_workspace(ws, None).unwrap();
+        app.enter_dir("b");
+
+        // Shared @var from a/one.http is visible, and b/two.http's @collide wins!
+        let env = app.effective_env();
+        assert_eq!(env.get("shared"), Some("from-a"));
+        assert_eq!(env.get("collide"), Some("from-b"));
+
+        // 4 Pre, 5 Post, 6 Global tabs render their content cleanly on a 140+ col terminal.
+        app.handle_key(KeyCode::Char('5'), KeyModifiers::NONE);
+        assert_eq!(app.request_tab(), RequestTab::Post);
+        let post_text = render(&app, 150, 28);
+        assert!(post_text.contains("4 Pre"), "{post_text}");
+        assert!(post_text.contains("5 Post •"), "{post_text}");
+        assert!(post_text.contains("6 Global •"), "{post_text}");
+        assert!(post_text.contains("7 Resolved"), "{post_text}");
+        assert!(post_text.contains("client.test('ok'"), "{post_text}");
+
+        app.handle_key(KeyCode::Char('6'), KeyModifiers::NONE);
+        assert_eq!(app.request_tab(), RequestTab::Global);
+        let global_text = render(&app, 150, 28);
+        assert!(global_text.contains("@collide"), "{global_text}");
+        assert!(global_text.contains("client.global.set('boot', 'yes')"), "{global_text}");
+
+        // Simulate script execution outcome and inspect Response `Tests` tab.
+        let mut outcome = crate::script::ScriptOutcome::default();
+        outcome.globals.insert("auth_token".into(), "tok_123".into());
+        outcome.tests.push(crate::script::TestResult {
+            name: "ok".into(),
+            passed: true,
+            message: None,
+        });
+        outcome.logs.push("hello from js".into());
+        app.finish_request_with_script(
+            ResponseRecord {
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                request_ref: "b/Two".into(),
+                method: "GET".into(),
+                url: "https://api.test/from-a/from-b".into(),
+                final_url: "https://api.test/from-a/from-b".into(),
+                status: 200,
+                status_text: "OK".into(),
+                elapsed_ms: 10,
+                size_bytes: 2,
+                content_type: Some("application/json".into()),
+                headers: vec![],
+                body_kind: BodyKind::Text,
+                body: "{}".into(),
+            },
+            outcome,
+        );
+        assert_eq!(app.effective_env().get("auth_token"), Some("tok_123"));
+
+        // Switch Response tab to Tests (H twice: Body -> Headers -> Tests).
+        app.handle_key(KeyCode::Char('H'), KeyModifiers::SHIFT);
+        app.handle_key(KeyCode::Char('H'), KeyModifiers::SHIFT);
+        assert_eq!(app.response_tab(), ResponseTab::Tests);
+        let resp_text = render(&app, 150, 28);
+        assert!(resp_text.contains("Tests (1/1)"), "{resp_text}");
+        assert!(resp_text.contains("✓ ok"), "{resp_text}");
+        assert!(resp_text.contains("hello from js"), "{resp_text}");
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }
