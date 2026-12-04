@@ -86,6 +86,11 @@ pub struct HttpFile {
     pub path: Option<PathBuf>,
     /// Top-level `@var = value` declarations appearing before the first request.
     pub variables: Vec<(String, String)>,
+    /// Top-level global setup JS scripts (`< {% ... %}` / `< ./script.js`) appearing
+    /// before the first `###` request block.
+    pub global_scripts: Vec<String>,
+    /// 1-indexed last line of the top-level preamble (0 if none).
+    pub preamble_line_end: usize,
     pub requests: Vec<HttpRequest>,
     pub warnings: Vec<String>,
 }
@@ -329,15 +334,21 @@ fn parse_chunk(chunk: Chunk<'_>, is_first_chunk: bool, file: &mut HttpFile) {
         break;
     }
 
-    // No request line in this chunk: keep any top-level @vars and move on.
+    // No request line in this chunk: keep any top-level @vars / global scripts and move on.
     if i >= lines.len() {
-        if !variables.is_empty() {
-            if is_first_chunk || file.requests.is_empty() {
+        if is_first_chunk || file.requests.is_empty() {
+            if !variables.is_empty() {
                 file.variables.extend(variables);
-            } else if let Some(last) = file.requests.last_mut() {
-                // Keep trailing variable declarations reachable for consistency.
-                last.variables.extend(variables);
             }
+            if !pre_scripts.is_empty() {
+                file.global_scripts.extend(pre_scripts);
+            }
+            file.preamble_line_end = chunk.line_end;
+        } else if !variables.is_empty()
+            && let Some(last) = file.requests.last_mut()
+        {
+            // Keep trailing variable declarations reachable for consistency.
+            last.variables.extend(variables);
         }
         return;
     }
@@ -1071,6 +1082,88 @@ pub fn remove_request_in_str(original: &str, http_req: &HttpRequest) -> String {
         result.push_str(eol);
     }
     result
+}
+
+/// Replace or insert the top-level preamble (`@var = value` and global `< {% ... %}`
+/// setup scripts) before the first request block in an `.http` file.
+pub fn replace_preamble_in_str(
+    original: &str,
+    variables: &[(String, String)],
+    global_scripts: &[String],
+    prev_preamble_end: usize,
+) -> String {
+    let eol = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let has_bom = original.starts_with('\u{feff}');
+    let body = original.strip_prefix('\u{feff}').unwrap_or(original);
+    let raw_lines: Vec<&str> = body.lines().collect();
+
+    let mut cut = prev_preamble_end.min(raw_lines.len());
+    while cut < raw_lines.len() && raw_lines[cut].trim().is_empty() {
+        cut += 1;
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    for (k, v) in variables {
+        out_lines.push(format!("@{k} = {v}"));
+    }
+    for script in global_scripts {
+        let trimmed = script.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out_lines.is_empty() {
+            out_lines.push(String::new());
+        }
+        for line in trimmed.lines() {
+            out_lines.push(line.to_string());
+        }
+    }
+
+    if !out_lines.is_empty() && cut < raw_lines.len() {
+        out_lines.push(String::new());
+    }
+    for line in &raw_lines[cut..] {
+        out_lines.push((*line).to_string());
+    }
+
+    let mut result = String::new();
+    if has_bom {
+        result.push('\u{feff}');
+    }
+    if !out_lines.is_empty() {
+        result.push_str(&out_lines.join(eol));
+        result.push_str(eol);
+    }
+    result
+}
+
+/// Atomically save an updated top-level preamble (`@var`s + global JS setup) into an `.http` file.
+pub fn save_http_preamble(
+    path: &Path,
+    variables: &[(String, String)],
+    global_scripts: &[String],
+    prev_preamble_end: usize,
+) -> Result<()> {
+    let display = path.display().to_string();
+    let original = fs::read_to_string(path).map_err(|source| HttpFileError::Io {
+        path: display.clone(),
+        source,
+    })?;
+    let updated = replace_preamble_in_str(&original, variables, global_scripts, prev_preamble_end);
+    crate::store::write_atomic(path, updated.as_bytes()).map_err(|err| match err {
+        crate::store::StoreError::Io(source) => HttpFileError::Io {
+            path: display,
+            source,
+        },
+        other => HttpFileError::Io {
+            path: display,
+            source: std::io::Error::other(other.to_string()),
+        },
+    })
 }
 
 /// Atomically save an updated [`HttpRequest`] back into its `.http` file on disk.

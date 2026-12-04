@@ -467,6 +467,44 @@ impl Workspace {
         self.collections[index.collection].files[index.file].parsed = reparsed;
         Ok(path)
     }
+
+    /// Persist an edited [`RequestDef`] along with its `pre_scripts` and `post_scripts`.
+    pub fn save_request_full(
+        &mut self,
+        index: TargetIndex,
+        updated: &RequestDef,
+        pre_scripts: &[String],
+        post_scripts: &[String],
+    ) -> Result<PathBuf> {
+        let path = self.file(index).path.clone();
+        let mut http_req = self.http_request(index).clone();
+        http_req.request = updated.clone();
+        http_req.pre_scripts = pre_scripts.to_vec();
+        http_req.post_scripts = post_scripts.to_vec();
+        if updated.body.is_some() {
+            http_req.body_file = None;
+        }
+        http_file::save_http_request(&path, &http_req)?;
+        let reparsed = http_file::load_http_file(&path)?;
+        self.collections[index.collection].files[index.file].parsed = reparsed;
+        Ok(path)
+    }
+
+    /// Persist an `.http` file's top-level `@var` declarations and global setup JS scripts.
+    pub fn save_file_preamble(
+        &mut self,
+        index: TargetIndex,
+        variables: &[(String, String)],
+        global_scripts: &[String],
+    ) -> Result<PathBuf> {
+        let file = self.file(index);
+        let path = file.path.clone();
+        let prev_end = file.parsed.preamble_line_end;
+        http_file::save_http_preamble(&path, variables, global_scripts, prev_end)?;
+        let reparsed = http_file::load_http_file(&path)?;
+        self.collections[index.collection].files[index.file].parsed = reparsed;
+        Ok(path)
+    }
 }
 
 fn body_lang_for_file(req: &RequestDef, path: &Path) -> BodyLang {

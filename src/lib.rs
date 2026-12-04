@@ -15,6 +15,7 @@ pub mod http_file;
 pub mod import;
 pub mod model;
 pub mod output;
+pub mod script;
 pub mod store;
 pub mod template;
 pub mod ui;
