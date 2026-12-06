@@ -616,14 +616,18 @@ fn large_json_streams_full_on_pipe_and_out_writes_exact_bytes() {
         &format!("{base}/items"),
         "--out",
         out_file.to_str().unwrap(),
+        "--no-history",
     ]);
     let stdout = out(&run);
     assert!(stdout.contains("200 OK"));
+    let z_pos = stdout.find("\"z\": 1").expect("z key missing");
+    let a_pos = stdout.find("\"a\": 2").expect("a key missing");
+    assert!(z_pos < a_pos, "object keys must preserve wire order");
     assert!(stdout.contains("\"id\": 0"));
     assert!(stdout.contains("\"id\": 2999"));
     assert!(stdout.contains("\"next_cursor\": \"end\""));
     assert!(!stdout.contains("more items"));
-    assert!(stdout.contains("wrote "));
+    assert!(stdout.contains("\nwrote "), "streamed body must end with newline before wrote note");
 
     let written = std::fs::read_to_string(&out_file).unwrap();
     assert_eq!(written, body);

@@ -2730,8 +2730,9 @@ impl App {
         if let Some(ref c) = cached
             && c.omitted > 0
         {
+            let unit = if c.omitted == 1 { "item" } else { "items" };
             self.note(&format!(
-                "collapsed {} JSON items — use `yap run … --out` for the full body",
+                "collapsed {} JSON {unit} — use `yap run … --out` for the full body",
                 fmt::format_count(c.omitted)
             ));
         }

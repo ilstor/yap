@@ -97,7 +97,11 @@ pub fn print_body(palette: &Palette, record: &ResponseRecord) {
         Collapse::No
     };
     let mut out = BufWriter::new(std::io::stdout().lock());
-    let _ = write_body(&mut out, palette, record, collapse);
+    if let Err(e) = write_body(&mut out, palette, record, collapse)
+        && e.kind() != io::ErrorKind::BrokenPipe
+    {
+        eprintln!("yap: could not print body: {e}");
+    }
     let _ = out.flush();
 }
 
@@ -149,8 +153,15 @@ fn write_body_with_err<W: Write, E: Write>(
                             writeln!(w)
                         }
                         fmt::PrettyResult::Err { message, .. } => {
-                            writeln!(err_w, "warning: invalid JSON ({message}); showing raw body")?;
-                            writeln!(w, "{}", record.body)
+                            writeln!(w, "{}", record.body)?;
+                            w.flush()?;
+                            writeln!(
+                                err_w,
+                                "{}",
+                                palette.dim(&format!(
+                                    "warning: invalid JSON ({message}); showing raw body"
+                                ))
+                            )
                         }
                     }
                 }
@@ -163,11 +174,23 @@ fn write_body_with_err<W: Write, E: Write>(
                         fmt::PrettyResult::Ok { .. } => writeln!(w),
                         fmt::PrettyResult::Err { printed, message } => {
                             if !printed {
-                                writeln!(w, "{}", record.body)
+                                writeln!(w, "{}", record.body)?;
+                                w.flush()?;
+                                writeln!(
+                                    err_w,
+                                    "{}",
+                                    palette.dim(&format!(
+                                        "warning: invalid JSON ({message}); showing raw body"
+                                    ))
+                                )
                             } else {
                                 writeln!(w)?;
                                 w.flush()?;
-                                writeln!(err_w, "warning: JSON parse error ({message})")
+                                writeln!(
+                                    err_w,
+                                    "{}",
+                                    palette.dim(&format!("warning: JSON parse error ({message})"))
+                                )
                             }
                         }
                     }
@@ -340,6 +363,7 @@ mod tests {
         let e_tty = String::from_utf8(err_tty).unwrap();
         assert_eq!(s_tty.trim_end(), r.body);
         assert!(e_tty.contains("invalid JSON"));
+        assert!(e_tty.contains("line"), "{e_tty}");
 
         // Collapse::No streams partial output and reports error on stderr
         let mut out_pipe = Vec::new();
@@ -350,6 +374,18 @@ mod tests {
         assert!(s_pipe.contains("\"id\": 0"));
         assert!(!s_pipe.contains("BROKEN"));
         assert!(e_pipe.contains("JSON parse error"));
+        assert!(e_pipe.contains("line"), "{e_pipe}");
+
+        // Collapse::No with nothing written yet falls back to raw and notes on stderr
+        let mut raw = record();
+        raw.body = "x".repeat(fmt::STREAMING_THRESHOLD + 16);
+        let mut out_raw = Vec::new();
+        let mut err_raw = Vec::new();
+        write_body_with_err(&mut out_raw, &mut err_raw, &p, &raw, Collapse::No).unwrap();
+        assert_eq!(String::from_utf8(out_raw).unwrap(), format!("{}\n", raw.body));
+        let e_raw = String::from_utf8(err_raw).unwrap();
+        assert!(e_raw.contains("invalid JSON"), "{e_raw}");
+        assert!(e_raw.contains("line"), "{e_raw}");
     }
 
     #[test]
