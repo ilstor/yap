@@ -74,24 +74,22 @@ The TUI uses a Postman-style layout with both **keyboard** and **mouse** support
 
 ### Keyboard shortcuts
 
-On macOS, shortcuts use `Cmd` (`⌘`) in terminals that support the Kitty keyboard protocol (Ghostty, Kitty, WezTerm, Alacritty, iTerm2 3.5+, etc.), with `Ctrl` still accepted as a fallback (`Ctrl+C` always quits).
-
 | Key | Action |
 |---|---|
-| `Cmd+B` / `Ctrl+B` or `\` | Collapse / expand the collections sidebar (works globally, even while editing) |
+| `Ctrl+B` or `\` | Collapse / expand the collections sidebar (works globally, even while editing) |
 | `Tab` / `Shift+Tab` | Cycle pane focus (`Collections` → `Request` → `Response`) |
 | `j` / `k` or `↑` / `↓` | Move selection in sidebar/rows, or scroll Body/Response |
 | `h` / `l`, `Space`, `z` | Collapse/expand folder in sidebar; switch tabs in Request/Response |
 | `1` `2` `3` `4` or `[` `]` | Switch Request tabs (`Headers`, `Params`, `Body`, `Resolved`) |
 | `H` | Toggle Response `Body` / `Headers` tab |
-| `Cmd+Enter` / `Ctrl+Enter` | Send the selected request from any pane |
+| `Ctrl+Enter` or `Ctrl+R` | Send the selected request from any pane |
 | `m` | Cycle HTTP method (`GET` → `POST` → `PUT` → `PATCH` → `DELETE` → …) |
 | `u` | Edit URL inline (live variable validation) |
 | `a` / `i` / `d` | Add / edit / delete a Header or Query Param inline |
 | `b` / `t` | Edit request body inline / cycle body type (`JSON`, `Form`, `Text`) |
-| `Cmd+E` / `Ctrl+E` | Edit request body in `$VISUAL` / `$EDITOR` |
-| `Cmd+S` / `Ctrl+S` | Save edits back to the `.http` file (or JSON collection) |
-| `Cmd+D` / `Ctrl+D` | Duplicate the selected request |
+| `Ctrl+E` | Edit request body in `$VISUAL` / `$EDITOR` |
+| `Ctrl+S` | Save edits back to the `.http` file (or JSON collection) |
+| `Ctrl+D` | Duplicate the selected request |
 | `e` / `E` | Cycle environment / open Environment Switcher modal (`s` toggles secrets) |
 | `/` | Filter requests (auto-expands sidebar if collapsed) |
 | `R` | Reload workspace files from disk |

@@ -2814,21 +2814,18 @@ impl App {
     // ---- keys --------------------------------------------------------------
 
     pub fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
-        if modifiers.contains(KeyModifiers::CONTROL)
-            && !modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::META)
-            && matches!(code, KeyCode::Char('c' | 'C'))
-        {
-            self.flush_dirty_quietly();
-            self.quit = true;
-            return;
-        }
-        if has_shortcut_modifier(modifiers) {
+        if modifiers.contains(KeyModifiers::CONTROL) {
             match code {
+                KeyCode::Char('c' | 'C') => {
+                    self.flush_dirty_quietly();
+                    self.quit = true;
+                    return;
+                }
                 KeyCode::Char('b' | 'B') => {
                     self.toggle_sidebar();
                     return;
                 }
-                KeyCode::Enter
+                KeyCode::Enter | KeyCode::Char('r' | 'R')
                     if !self.method_picker_open
                         && !self.env_picker_open
                         && !self.theme_picker_open
@@ -2847,7 +2844,7 @@ impl App {
             return;
         }
         if self.method_picker_open {
-            if !has_shortcut_modifier(modifiers) {
+            if !has_non_text_modifier(modifiers) {
                 self.handle_method_picker_key(code);
             }
             return;
@@ -2857,13 +2854,13 @@ impl App {
             return;
         }
         if self.env_picker_open {
-            if !has_shortcut_modifier(modifiers) {
+            if !has_non_text_modifier(modifiers) {
                 self.handle_env_picker_key(code);
             }
             return;
         }
         if self.theme_picker_open {
-            if !has_shortcut_modifier(modifiers) {
+            if !has_non_text_modifier(modifiers) {
                 self.handle_theme_picker_key(code);
             }
             return;
@@ -2874,7 +2871,7 @@ impl App {
         }
         self.message = None;
 
-        if has_shortcut_modifier(modifiers) {
+        if modifiers.contains(KeyModifiers::CONTROL) {
             match code {
                 KeyCode::Char('s' | 'S') => self.save_selected(),
                 KeyCode::Char('d' | 'D') => self.duplicate_selected_request(),
@@ -2883,6 +2880,9 @@ impl App {
                 }
                 _ => {}
             }
+            return;
+        }
+        if has_non_text_modifier(modifiers) {
             return;
         }
 
@@ -3466,7 +3466,7 @@ impl App {
         match &mut mode {
             EditMode::None => {}
             EditMode::Url { value, cursor } => {
-                if has_shortcut_modifier(modifiers) {
+                if has_non_text_modifier(modifiers) {
                     self.edit = mode;
                     return;
                 }
@@ -3520,7 +3520,7 @@ impl App {
                 value,
                 cursor,
             } => {
-                if has_shortcut_modifier(modifiers) {
+                if has_non_text_modifier(modifiers) {
                     self.edit = mode;
                     return;
                 }
@@ -3549,7 +3549,9 @@ impl App {
                 col,
             } => {
                 let target = *target;
-                if matches!(code, KeyCode::Char('s' | 'S')) && has_shortcut_modifier(modifiers) {
+                if matches!(code, KeyCode::Char('s' | 'S'))
+                    && modifiers.contains(KeyModifiers::CONTROL)
+                {
                     let content = lines.join("\n");
                     self.commit_text_edit(target, content, "body updated");
                     if target != TextTarget::Global {
@@ -3557,7 +3559,7 @@ impl App {
                     }
                     return;
                 }
-                if has_shortcut_modifier(modifiers) {
+                if has_non_text_modifier(modifiers) {
                     self.edit = mode;
                     return;
                 }
@@ -3636,7 +3638,7 @@ impl App {
                         }
                         return;
                     }
-                    KeyCode::Char(ch) if !has_shortcut_modifier(modifiers) => {
+                    KeyCode::Char(ch) if !has_non_text_modifier(modifiers) => {
                         insert_char_at(&mut lines[*row], *col, ch);
                         *col += 1;
                     }
@@ -3762,7 +3764,7 @@ impl App {
         let Some(mut step) = self.add_dialog.take() else {
             return;
         };
-        if has_shortcut_modifier(modifiers) {
+        if has_non_text_modifier(modifiers) {
             self.add_dialog = Some(step);
             return;
         }
@@ -3935,7 +3937,7 @@ impl App {
     }
 
     fn handle_filter_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
-        if has_shortcut_modifier(modifiers) {
+        if has_non_text_modifier(modifiers) {
             return;
         }
         match code {
@@ -4061,13 +4063,10 @@ fn split_at_char(s: &str, char_idx: usize) -> (&str, &str) {
     s.split_at(byte_idx)
 }
 
-/// Whether `modifiers` carries a primary shortcut modifier.
-///
-/// On macOS, shortcuts use the Command key (`SUPER`, or `META` in some
-/// terminal configurations). `CONTROL` is also accepted everywhere so terminals
-/// that do not forward Command (such as Apple Terminal.app or tmux) continue to
-/// work. `Ctrl+C` quit is handled separately so `Cmd+C` never quits the UI.
-fn has_shortcut_modifier(modifiers: KeyModifiers) -> bool {
+/// Modifiers that should never be treated as plain text input or bare-key
+/// actions (`Ctrl`, `Super`/`Cmd`, `Meta`). `Alt` is intentionally excluded so
+/// macOS/European keyboard layouts can still type symbols via `Option`.
+fn has_non_text_modifier(modifiers: KeyModifiers) -> bool {
     modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::META)
 }
 
@@ -4093,7 +4092,7 @@ fn apply_single_line_key(
                 remove_char_at(value, *cursor);
             }
         }
-        KeyCode::Char(ch) if !has_shortcut_modifier(modifiers) => {
+        KeyCode::Char(ch) if !has_non_text_modifier(modifiers) => {
             insert_char_at(value, *cursor, ch);
             *cursor += 1;
         }
@@ -4863,8 +4862,8 @@ DELETE {{host}}/{{api}}/users/9
     }
 
     #[test]
-    fn command_key_shortcuts_work_for_macos_and_do_not_leak_chars_or_quit() {
-        let root = std::env::temp_dir().join(format!("yap-ui-cmd-{}", uuid::Uuid::new_v4()));
+    fn ctrl_r_sends_from_any_pane_and_stray_super_keys_do_not_leak() {
+        let root = std::env::temp_dir().join(format!("yap-ui-ctrl-r-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join("users")).unwrap();
         fs::write(
             root.join("users/crud.http"),
@@ -4876,53 +4875,40 @@ DELETE {{host}}/{{api}}/users/9
         let mut app = App::load_workspace(ws, None).unwrap();
         app.enter_dir("users");
 
-        // Cmd+B toggles sidebar globally (including SUPER and META).
-        assert!(!app.sidebar_collapsed());
-        app.handle_key(KeyCode::Char('b'), KeyModifiers::SUPER);
-        assert!(app.sidebar_collapsed());
-        app.handle_key(KeyCode::Char('B'), KeyModifiers::META);
-        assert!(!app.sidebar_collapsed());
+        // Ctrl+R sends from List pane.
+        app.handle_key(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert!(app.take_run_request().is_some());
 
-        // Cmd+Enter sends from any pane and commits active edits.
+        // Ctrl+R commits and sends while editing URL, and stray SUPER keys do not type text.
         app_handle(&mut app, KeyCode::Char('u'));
         assert!(matches!(app.edit_mode(), EditMode::Url { .. }));
-        // Unhandled Cmd+<char> must not insert text into URL editor.
         app.handle_key(KeyCode::Char('z'), KeyModifiers::SUPER);
         assert!(
             matches!(app.edit_mode(), EditMode::Url { value, .. } if value == "https://api.test/users")
         );
-        app.handle_key(KeyCode::Enter, KeyModifiers::SUPER);
+        app.handle_key(KeyCode::Char('R'), KeyModifiers::CONTROL);
         assert!(matches!(app.edit_mode(), EditMode::None));
         assert!(app.take_run_request().is_some());
 
-        // Cmd+S in Body edit mode commits and saves, and unhandled Cmd+<char> does not insert text.
+        // Ctrl+S (uppercase or lowercase) in Body edit mode commits and saves.
         app_handle(&mut app, KeyCode::Char('b'));
         assert!(matches!(app.edit_mode(), EditMode::Body { .. }));
         app.handle_key(KeyCode::Char('x'), KeyModifiers::SUPER);
         app.handle_key(KeyCode::Char('!'), KeyModifiers::NONE);
-        app.handle_key(KeyCode::Char('s'), KeyModifiers::SUPER);
+        app.handle_key(KeyCode::Char('S'), KeyModifiers::CONTROL);
         assert!(matches!(app.edit_mode(), EditMode::None));
         assert!(!app.selected_is_dirty());
         let saved = fs::read_to_string(root.join("users/crud.http")).unwrap();
         assert!(saved.contains("{\"ok\":true}!"), "{saved}");
         assert!(!saved.contains('x'), "{saved}");
 
-        // Cmd+E requests external editor.
-        app.handle_key(KeyCode::Char('e'), KeyModifiers::SUPER);
-        assert!(app.take_editor_request().is_some());
+        // Ctrl+R does not send while a modal picker is open.
+        app_handle(&mut app, KeyCode::Char('E'));
+        app.handle_key(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert!(app.take_run_request().is_none());
+        app_handle(&mut app, KeyCode::Esc);
 
-        // Cmd+D duplicates the selected request.
-        assert_eq!(app.entry_count(), 1);
-        app.handle_key(KeyCode::Char('d'), KeyModifiers::SUPER);
-        assert_eq!(app.entry_count(), 2);
-
-        // Cmd+S in normal mode saves dirty edits.
-        app_handle(&mut app, KeyCode::Char('m')); // change method -> dirty
-        assert!(app.selected_is_dirty());
-        app.handle_key(KeyCode::Char('S'), KeyModifiers::SUPER);
-        assert!(!app.selected_is_dirty());
-
-        // Cmd+C must NOT quit (only Ctrl+C quits) and must NOT trigger bare `c` (clear_response).
+        // Stray SUPER keys do not trigger bare-key actions or filter text.
         app.finish_request(ResponseRecord {
             timestamp: "2024-01-01T00:00:00Z".into(),
             request_ref: "users/List users".into(),
@@ -4938,23 +4924,14 @@ DELETE {{host}}/{{api}}/users/9
             body_kind: crate::model::BodyKind::Text,
             body: "ok".into(),
         });
-        assert!(app.response().is_some());
         app.handle_key(KeyCode::Char('c'), KeyModifiers::SUPER);
         assert!(!app.quit);
         assert!(app.response().is_some());
 
-        // Unhandled Cmd+<char> in filter mode must not append to filter.
         app_handle(&mut app, KeyCode::Char('/'));
-        assert!(app.is_filtering());
         app.handle_key(KeyCode::Char('a'), KeyModifiers::SUPER);
         assert_eq!(app.filter(), "");
-        app.handle_key(KeyCode::Char('b'), KeyModifiers::SUPER);
-        assert!(app.sidebar_collapsed());
         app_handle(&mut app, KeyCode::Esc);
-
-        // Ctrl+C still quits.
-        app.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert!(app.quit);
 
         fs::remove_dir_all(&root).ok();
     }

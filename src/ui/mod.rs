@@ -55,9 +55,9 @@ const TICK: Duration = Duration::from_millis(60);
 
 /// Enable Kitty keyboard protocol disambiguation when the terminal supports it.
 ///
-/// This allows terminals on macOS (Ghostty, Kitty, WezTerm, Alacritty, iTerm2,
-/// etc.) to report `Command` (`SUPER`) shortcuts and modified `Enter` keys
-/// (`Cmd+Enter` / `Ctrl+Enter`) instead of collapsing them to plain characters.
+/// This allows Unix terminals that support the protocol (Ghostty, Kitty,
+/// WezTerm, Alacritty, iTerm2 3.5+, etc.) to report modified `Enter` keys like
+/// `Ctrl+Enter` instead of collapsing them to plain `Enter`.
 const KEYBOARD_ENHANCEMENT_FLAGS: KeyboardEnhancementFlags =
     KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
 
