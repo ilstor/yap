@@ -14,7 +14,7 @@ use yap::history;
 use yap::import;
 use yap::model::{Auth, Body, BodyLang, Collection, Environment, Header, RequestDef};
 use yap::output::{self, Palette};
-use yap::store::{Store, StoreError, normalize_dir_path, slugify};
+use yap::store::{DirSettings, Store, StoreError, normalize_dir_path, slugify};
 use yap::ui::{self, Theme};
 use yap::workspace::Workspace;
 
@@ -473,7 +473,6 @@ pub(crate) enum EnvCommand {
 pub struct Ctx {
     store: Store,
     workspace: Option<Workspace>,
-    workspace_arg: Option<PathBuf>,
     cwd: Option<PathBuf>,
     palette: Palette,
 }
@@ -504,7 +503,7 @@ impl Ctx {
         let remembered = cwd
             .as_deref()
             .and_then(|dir| store.load_dir_settings(dir).ok().flatten());
-        let explicit = workspace_arg.clone().or_else(|| {
+        let explicit = workspace_arg.or_else(|| {
             std::env::var_os("YAP_WORKSPACE")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
@@ -526,7 +525,6 @@ impl Ctx {
         Ok(Ctx {
             store,
             workspace,
-            workspace_arg,
             cwd,
             palette: Palette::new(if no_color { Some(false) } else { None }),
         })
@@ -930,18 +928,25 @@ impl Ctx {
             .and_then(|dir| self.store.load_dir_settings(dir).ok().flatten())
             .unwrap_or_default();
 
-        let (workspace, explicit_ws) = match args.path {
+        let workspace = match args.path {
             Some(dir) => {
                 let resolved = resolve_against_cwd(&dir, self.cwd.as_deref());
-                (Some(Workspace::load(&resolved)?), Some(resolved))
+                Some(Workspace::load(&resolved)?)
             }
-            None => {
-                let explicit = self
-                    .workspace_arg
-                    .as_deref()
-                    .map(|dir| resolve_against_cwd(dir, self.cwd.as_deref()));
-                (self.workspace.clone(), explicit)
+            None => self.workspace.clone(),
+        };
+
+        let same_workspace = match (&workspace, &saved.workspace) {
+            (Some(ws), Some(saved_ws)) => {
+                normalize_dir_path(&ws.root) == normalize_dir_path(saved_ws)
             }
+            (None, None) => true,
+            _ => false,
+        };
+        let folder = if same_workspace {
+            saved.folder.clone()
+        } else {
+            None
         };
 
         let env = args
@@ -962,32 +967,26 @@ impl Ctx {
             },
         };
 
-        if let Some(cwd) = self.cwd.as_deref()
-            && (explicit_ws.is_some() || args.env.is_some() || args.theme.is_some())
-        {
-            let mut updated = saved;
-            if let Some(dir) = explicit_ws {
-                updated.workspace = Some(normalize_dir_path(&dir));
-            }
-            if let Some(env_name) = args.env {
-                updated.env = Some(env_name);
-            }
-            if let Some(theme_arg) = args.theme {
-                updated.theme = Some(Theme::from(theme_arg).name().to_string());
-            }
-            self.store.save_dir_settings(cwd, &updated)?;
-        }
-
         Ok(ui::UiOptions {
             env,
             workspace,
+            folder,
             theme,
         })
     }
 
+    fn save_ui_settings(&self, settings: &DirSettings) -> Result<()> {
+        if let Some(cwd) = self.cwd.as_deref() {
+            self.store.save_dir_settings(cwd, settings)?;
+        }
+        Ok(())
+    }
+
     fn cmd_ui(&self, args: UiArgs) -> Result<()> {
         let options = self.resolve_ui_options(args)?;
-        ui::run(&self.store, options)
+        let settings = ui::run(&self.store, options)?;
+        self.save_ui_settings(&settings)?;
+        Ok(())
     }
 
     fn cmd_env(&self, command: EnvCommand) -> Result<()> {
@@ -1429,7 +1428,6 @@ mod tests {
             Ctx {
                 store,
                 workspace: None,
-                workspace_arg: None,
                 cwd: None,
                 palette: Palette { enabled: false },
             },
@@ -1677,23 +1675,35 @@ mod tests {
     }
 
     #[test]
-    fn ui_remembers_startup_settings_per_directory_and_isolates_other_dirs() {
+    fn ui_saves_settings_on_exit_not_on_open_and_restores_folder_and_theme() {
         let root = std::env::temp_dir().join(format!("yap-cli-mem-{}", uuid::Uuid::new_v4()));
         let store = Store::at(root.join("yap-home"));
         store.ensure_layout().unwrap();
 
         let project_first = root.join("projects").join("first");
         let http_dir = project_first.join("src").join("http");
+        let alt_http_dir = root.join("alt-http");
         let other_dir = root.join("some-other-dir");
-        std::fs::create_dir_all(&http_dir).unwrap();
+        std::fs::create_dir_all(http_dir.join("users")).unwrap();
+        std::fs::create_dir_all(alt_http_dir.join("users")).unwrap();
         std::fs::create_dir_all(&other_dir).unwrap();
         std::fs::write(
-            http_dir.join("users.http"),
-            "### List users\nGET https://api.test/users\n",
+            http_dir.join("http-client.env.json"),
+            r#"{"dev":{"host":"https://dev.test"},"staging":{"host":"https://staging.test"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            http_dir.join("users").join("crud.http"),
+            "### List users\nGET {{host}}/users\n",
+        )
+        .unwrap();
+        std::fs::write(
+            alt_http_dir.join("users").join("alt.http"),
+            "### Alt users\nGET https://alt.test/users\n",
         )
         .unwrap();
 
-        // First run in `projects/first` with explicit `./src/http`, env, and theme.
+        // Opening with explicit args must NOT save settings before exit.
         let ctx1 =
             Ctx::new_in_dir(store.clone(), true, None, Some(project_first.clone())).unwrap();
         let opts1 = ctx1
@@ -1703,14 +1713,23 @@ mod tests {
                 theme: Some(ThemeArg::Norton),
             })
             .unwrap();
+        assert_eq!(store.load_dir_settings(&project_first).unwrap(), None);
         assert_eq!(
             opts1.workspace.as_ref().map(|w| normalize_dir_path(&w.root)),
             Some(normalize_dir_path(&http_dir))
         );
+        assert_eq!(opts1.folder, None);
         assert_eq!(opts1.env.as_deref(), Some("dev"));
         assert_eq!(opts1.theme, Theme::Norton);
 
-        // Next run in `projects/first` with NO args automatically loads saved settings.
+        // Inside the TUI: enter `users`, switch theme to Dracula, switch env to staging, then exit.
+        let mut app1 = ui::build_app(&store, opts1).unwrap();
+        app1.enter_dir("users");
+        app1.set_theme(Theme::Dracula);
+        app1.select_environment(Some(1)); // staging (sorted: dev, staging)
+        ctx1.save_ui_settings(&app1.dir_settings()).unwrap();
+
+        // Next run in `projects/first` with NO args restores workspace, opened folder, env, and theme.
         let ctx2 =
             Ctx::new_in_dir(store.clone(), true, None, Some(project_first.clone())).unwrap();
         let opts2 = ctx2.resolve_ui_options(UiArgs::default()).unwrap();
@@ -1718,33 +1737,82 @@ mod tests {
             opts2.workspace.as_ref().map(|w| normalize_dir_path(&w.root)),
             Some(normalize_dir_path(&http_dir))
         );
-        assert_eq!(opts2.env.as_deref(), Some("dev"));
-        assert_eq!(opts2.theme, Theme::Norton);
+        assert_eq!(opts2.folder.as_deref(), Some("users"));
+        assert_eq!(opts2.env.as_deref(), Some("staging"));
+        assert_eq!(opts2.theme, Theme::Dracula);
+        let mut app2 = ui::build_app(&store, opts2).unwrap();
+        assert_eq!(app2.current_dir(), "users");
+        assert_eq!(app2.theme(), Theme::Dracula);
+        assert_eq!(app2.env_name(), Some("staging"));
 
-        // Updating just `-e staging` in `projects/first` preserves remembered workspace & theme.
+        // Navigating back to root, resetting theme to default, and clearing env updates saved settings on exit.
+        app2.go_up_dir();
+        app2.set_theme(Theme::Default);
+        app2.select_environment(None);
+        ctx2.save_ui_settings(&app2.dir_settings()).unwrap();
+
         let ctx3 =
             Ctx::new_in_dir(store.clone(), true, None, Some(project_first.clone())).unwrap();
-        let opts3 = ctx3
+        let opts3 = ctx3.resolve_ui_options(UiArgs::default()).unwrap();
+        assert_eq!(opts3.folder, None);
+        assert_eq!(opts3.env, None);
+        assert_eq!(opts3.theme, Theme::Default);
+
+        // Save `users` again, then open a different workspace explicitly: old folder must not carry over.
+        let mut app3 = ui::build_app(&store, opts3).unwrap();
+        app3.enter_dir("users");
+        ctx3.save_ui_settings(&app3.dir_settings()).unwrap();
+
+        let ctx_alt =
+            Ctx::new_in_dir(store.clone(), true, None, Some(project_first.clone())).unwrap();
+        let opts_alt = ctx_alt
             .resolve_ui_options(UiArgs {
-                path: None,
-                env: Some("staging".into()),
+                path: Some(alt_http_dir.clone()),
+                env: None,
                 theme: None,
             })
             .unwrap();
         assert_eq!(
-            opts3.workspace.as_ref().map(|w| normalize_dir_path(&w.root)),
-            Some(normalize_dir_path(&http_dir))
+            opts_alt.workspace.as_ref().map(|w| normalize_dir_path(&w.root)),
+            Some(normalize_dir_path(&alt_http_dir))
         );
-        assert_eq!(opts3.env.as_deref(), Some("staging"));
-        assert_eq!(opts3.theme, Theme::Norton);
+        assert_eq!(opts_alt.folder, None);
 
-        // Running from `some-other-dir` with NO args uses nothing (no workspace, no env, default theme).
+        // Running from `some-other-dir` with NO args uses nothing (isolated from `projects/first`).
         let ctx_other =
             Ctx::new_in_dir(store.clone(), true, None, Some(other_dir.clone())).unwrap();
         let opts_other = ctx_other.resolve_ui_options(UiArgs::default()).unwrap();
         assert!(opts_other.workspace.is_none());
+        assert!(opts_other.folder.is_none());
         assert!(opts_other.env.is_none());
         assert_eq!(opts_other.theme, Theme::Default);
+
+        // Store mode also saves and restores opened folder (collection) and theme on exit.
+        let mut col = Collection::new("billing");
+        col.requests
+            .push(RequestDef::new("list", "GET", "https://billing.test/items"));
+        store.save_collection(&col).unwrap();
+        let mut app_other = ui::build_app(&store, opts_other).unwrap();
+        app_other.enter_dir("billing");
+        app_other.set_theme(Theme::Amber);
+        ctx_other.save_ui_settings(&app_other.dir_settings()).unwrap();
+
+        let ctx_other2 =
+            Ctx::new_in_dir(store.clone(), true, None, Some(other_dir.clone())).unwrap();
+        let opts_other2 = ctx_other2.resolve_ui_options(UiArgs::default()).unwrap();
+        let app_other2 = ui::build_app(&store, opts_other2).unwrap();
+        assert_eq!(app_other2.current_dir(), "billing");
+        assert_eq!(app_other2.theme(), Theme::Amber);
+
+        // If the saved folder is deleted on disk, startup falls back to root gracefully.
+        std::fs::remove_dir_all(http_dir.join("users")).unwrap();
+        let ctx_missing_folder =
+            Ctx::new_in_dir(store.clone(), true, None, Some(project_first.clone())).unwrap();
+        let opts_missing_folder = ctx_missing_folder
+            .resolve_ui_options(UiArgs::default())
+            .unwrap();
+        let app_missing_folder = ui::build_app(&store, opts_missing_folder).unwrap();
+        assert_eq!(app_missing_folder.current_dir(), "");
 
         // If the saved workspace directory is later removed, startup falls back gracefully.
         std::fs::remove_dir_all(&http_dir).unwrap();
@@ -1752,6 +1820,7 @@ mod tests {
             Ctx::new_in_dir(store.clone(), true, None, Some(project_first.clone())).unwrap();
         let opts_deleted = ctx_deleted.resolve_ui_options(UiArgs::default()).unwrap();
         assert!(opts_deleted.workspace.is_none());
+        assert!(opts_deleted.folder.is_none());
 
         std::fs::remove_dir_all(&root).ok();
     }

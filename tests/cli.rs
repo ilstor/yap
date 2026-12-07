@@ -645,7 +645,7 @@ fn no_args_starts_tui_by_default() {
 }
 
 #[test]
-fn remembers_workspace_setting_per_directory_and_not_in_other_dirs() {
+fn opening_ui_does_not_save_settings_and_saved_dir_settings_stay_isolated() {
     let scratch = Scratch::new();
     let project_first = scratch.dir.join("projects").join("first");
     let http_dir = project_first.join("src").join("http");
@@ -658,15 +658,31 @@ fn remembers_workspace_setting_per_directory_and_not_in_other_dirs() {
     )
     .unwrap();
 
-    // Start TUI from `projects/first` pointing at `./src/http` (fails on non-TTY after saving).
+    // Launching TUI on a non-TTY fails before running and must NOT save settings on open.
     let mut cmd = scratch.command();
     cmd.current_dir(&project_first)
         .args(["ui", "./src/http", "-e", "demo", "--theme", "norton"])
         .assert()
         .code(1);
 
-    // Next run from `projects/first` without `-w` remembers `./src/http` directly
+    let store = yap::store::Store::at(&scratch.dir);
+    assert_eq!(store.load_dir_settings(&project_first).unwrap(), None);
+
+    // Once settings are saved for `projects/first` (as happens on TUI exit),
+    // subsequent runs from `projects/first` without `-w` load `./src/http` directly
     // (so collection is `users`, not `src/http/users`).
+    store
+        .save_dir_settings(
+            &project_first,
+            &yap::store::DirSettings {
+                workspace: Some(yap::store::normalize_dir_path(&http_dir)),
+                folder: Some("users".into()),
+                env: Some("demo".into()),
+                theme: Some("norton".into()),
+            },
+        )
+        .unwrap();
+
     let mut list_first = scratch.command();
     let out_first = out(&list_first
         .current_dir(&project_first)

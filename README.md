@@ -52,9 +52,9 @@ cargo test                 # offline unit + end-to-end tests (loopback only)
   while leaving comments, `@var` declarations, and sibling requests untouched.
 - **Workspace discovery**: pass `-w <dir>`, pass a path to `yap ui <dir>`, set
   `YAP_WORKSPACE`, or simply run `yap` inside a directory containing `.http` files (otherwise
-  `yap` falls back to its built-in JSON store). Startup settings (`workspace`, `-e`, `--theme`)
-  passed when launching the TUI are remembered per launch directory in `settings.json`, so running
-  `yap` again from the same directory automatically reloads that collection without affecting
+  `yap` falls back to its built-in JSON store). UI settings (`workspace`, opened folder, active
+  environment, and `theme`) are saved per launch directory in `settings.json` on exit, so running
+  `yap` again from the same directory automatically restores where you left off without affecting
   other directories.
 
 A ready-to-explore sample collection lives in `examples/http-sample/` (18 requests across
@@ -217,7 +217,7 @@ platform config directory (`~/.config/yap`, `~/Library/Application Support/yap`,
 collections/<slug>.json   one file per collection, requests inline
 envs/<slug>.json          one file per environment
 history.jsonl             last 200 responses, bodies truncated to 4 KiB
-settings.json             remembered per-directory startup settings
+settings.json             remembered per-directory UI settings (saved on exit)
 ```
 
 Every write is temp-file-then-rename (atomic), so a crash cannot leave a half-written file.

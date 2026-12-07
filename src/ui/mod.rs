@@ -28,7 +28,7 @@ use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 use crate::engine;
 use crate::model::ResponseRecord;
 use crate::script::{self, ScriptOutcome};
-use crate::store::Store;
+use crate::store::{DirSettings, Store};
 use crate::workspace::Workspace;
 
 /// What the UI was asked to start with.
@@ -36,7 +36,24 @@ use crate::workspace::Workspace;
 pub struct UiOptions {
     pub env: Option<String>,
     pub workspace: Option<Workspace>,
+    pub folder: Option<String>,
     pub theme: Theme,
+}
+
+/// Build an initialized [`App`] from resolved [`UiOptions`].
+pub fn build_app(store: &Store, options: UiOptions) -> Result<App> {
+    let mut app = match options.workspace {
+        Some(workspace) => App::load_workspace(workspace, options.env.as_deref())?,
+        None => App::load(store, options.env.as_deref())?,
+    };
+    app.set_theme(options.theme);
+    if let Some(folder) = options.folder.as_deref()
+        && !folder.is_empty()
+        && app.has_dir(folder)
+    {
+        app.enter_dir(folder);
+    }
+    Ok(app)
 }
 
 /// Anything the background worker can come back with.
@@ -70,7 +87,7 @@ fn enable_keyboard_enhancement() -> bool {
         .is_ok()
 }
 
-pub fn run(store: &Store, options: UiOptions) -> Result<()> {
+pub fn run(store: &Store, options: UiOptions) -> Result<DirSettings> {
     // crossterm is perfectly happy to "enter the alternate screen" on a pipe,
     // which leaves a draw loop spinning forever with nobody watching
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
@@ -79,11 +96,7 @@ pub fn run(store: &Store, options: UiOptions) -> Result<()> {
         );
     }
 
-    let mut app = match options.workspace {
-        Some(workspace) => App::load_workspace(workspace, options.env.as_deref())?,
-        None => App::load(store, options.env.as_deref())?,
-    };
-    app.set_theme(options.theme);
+    let mut app = build_app(store, options)?;
 
     // installs raw mode, the alternate screen and a panic hook that puts the
     // terminal back the way it was found. try_init rather than init so that a
@@ -106,7 +119,7 @@ pub fn run(store: &Store, options: UiOptions) -> Result<()> {
     let _ = std::io::stdout().execute(DisableMouseCapture);
     ratatui::restore();
     result?;
-    Ok(())
+    Ok(app.dir_settings())
 }
 
 fn event_loop(

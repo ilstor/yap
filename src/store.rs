@@ -6,7 +6,7 @@
 //! collections/<slug>.json   one file per collection, requests inline
 //! envs/<slug>.json          one file per environment
 //! history.jsonl             append-only log of executed requests
-//! settings.json             remembered per-directory startup settings
+//! settings.json             remembered per-directory UI settings (saved on exit)
 //! ```
 //!
 //! Every write goes through `write_atomic`: temp file in the same directory,
@@ -24,11 +24,13 @@ use crate::model::{Collection, Environment};
 pub const HISTORY_FILE: &str = "history.jsonl";
 pub const SETTINGS_FILE: &str = "settings.json";
 
-/// Last startup settings remembered for a launch directory.
+/// Last UI settings remembered for a launch directory (saved on exit).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -37,7 +39,10 @@ pub struct DirSettings {
 
 impl DirSettings {
     pub fn is_empty(&self) -> bool {
-        self.workspace.is_none() && self.env.is_none() && self.theme.is_none()
+        self.workspace.is_none()
+            && self.folder.is_none()
+            && self.env.is_none()
+            && self.theme.is_none()
     }
 }
 
@@ -449,6 +454,7 @@ mod tests {
 
         let first_settings = DirSettings {
             workspace: Some(normalize_dir_path(&http_dir)),
+            folder: Some("users".into()),
             env: Some("dev".into()),
             theme: Some("norton".into()),
         };

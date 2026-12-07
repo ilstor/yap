@@ -14,7 +14,7 @@ use crate::fmt;
 use crate::http_file::{BodyFile, EnvEntry, HttpEnv};
 use crate::model::{Auth, Body, BodyLang, Environment, Header, RequestDef, ResponseRecord};
 use crate::script::{self, ScriptOutcome};
-use crate::store::Store;
+use crate::store::{DirSettings, Store, normalize_dir_path};
 use crate::workspace::{TargetIndex, Workspace};
 
 /// The response body is shown from a window, not in full: a multi-megabyte
@@ -1439,6 +1439,43 @@ impl App {
 
     pub fn current_dir(&self) -> &str {
         &self.current_dir
+    }
+
+    pub fn has_dir(&self, dir: &str) -> bool {
+        if dir.is_empty() {
+            return true;
+        }
+        let prefix = format!("{dir}/");
+        self.entries
+            .iter()
+            .map(|e| e.collection.as_str())
+            .chain(self.known_dirs.iter().map(String::as_str))
+            .any(|col| col == dir || col.starts_with(&prefix))
+    }
+
+    /// Snapshot the current UI settings to persist for the launch directory on exit.
+    pub fn dir_settings(&self) -> DirSettings {
+        let workspace = match &self.source {
+            Source::Workspace(ws) => Some(normalize_dir_path(&ws.root)),
+            Source::Store(_) => None,
+        };
+        let folder = if self.current_dir.is_empty() {
+            None
+        } else {
+            Some(self.current_dir.clone())
+        };
+        let env = self.env_name().map(str::to_string);
+        let active_theme = if self.theme_picker_open {
+            self.theme_picker_previous
+        } else {
+            self.theme
+        };
+        DirSettings {
+            workspace,
+            folder,
+            env,
+            theme: Some(active_theme.name().to_string()),
+        }
     }
 
     pub fn enter_dir(&mut self, dir: &str) {
@@ -4932,6 +4969,56 @@ DELETE {{host}}/{{api}}/users/9
         app.handle_key(KeyCode::Char('a'), KeyModifiers::SUPER);
         assert_eq!(app.filter(), "");
         app_handle(&mut app, KeyCode::Esc);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn dir_settings_captures_workspace_folder_env_and_confirmed_theme() {
+        let root = std::env::temp_dir().join(format!("yap-app-settings-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("api/v1")).unwrap();
+        fs::write(
+            root.join("http-client.env.json"),
+            r#"{"dev":{"host":"https://dev.test"},"prod":{"host":"https://prod.test"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("api/v1/users.http"),
+            "### List users\nGET {{host}}/users\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(&root).unwrap();
+        let mut app = App::load_workspace(ws, Some("dev")).unwrap();
+        assert!(app.has_dir(""));
+        assert!(app.has_dir("api"));
+        assert!(app.has_dir("api/v1"));
+        assert!(!app.has_dir("missing"));
+
+        app.enter_dir("api/v1");
+        app.set_theme(Theme::Dracula);
+        assert_eq!(
+            app.dir_settings(),
+            DirSettings {
+                workspace: Some(normalize_dir_path(&root)),
+                folder: Some("api/v1".into()),
+                env: Some("dev".into()),
+                theme: Some("dracula".into()),
+            }
+        );
+
+        // Previewing another theme in the picker without confirming does not overwrite the saved theme on Ctrl+C.
+        app.open_theme_picker();
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.quit);
+        assert_eq!(app.dir_settings().theme.as_deref(), Some("dracula"));
+
+        // Navigating back to root clears `folder`.
+        app.go_up_dir();
+        assert_eq!(app.dir_settings().folder.as_deref(), Some("api"));
+        app.go_up_dir();
+        assert_eq!(app.dir_settings().folder, None);
 
         fs::remove_dir_all(&root).ok();
     }
