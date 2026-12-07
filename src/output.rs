@@ -215,10 +215,14 @@ pub fn print_prepared(palette: &Palette, prepared: &PreparedRequest) {
         println!("{}", palette.dim("-- body --"));
         println!("{body}");
     }
+    let proxy_part = match &prepared.proxy {
+        Some(proxy) => format!(" · proxy: {proxy}"),
+        None => String::new(),
+    };
     println!(
         "{}",
         palette.dim(&format!(
-            "timeout: {} · redirects: {}",
+            "timeout: {} · redirects: {}{proxy_part}",
             if prepared.timeout_ms == 0 {
                 "none".to_string()
             } else {

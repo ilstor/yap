@@ -632,3 +632,77 @@ fn large_json_streams_full_on_pipe_and_out_writes_exact_bytes() {
     let written = std::fs::read_to_string(&out_file).unwrap();
     assert_eq!(written, body);
 }
+
+#[test]
+fn no_args_starts_tui_by_default() {
+    let scratch = Scratch::new();
+    let res = scratch.run(&[]).code(1);
+    assert!(
+        err(&res).contains("`yap ui` needs a terminal on stdin and stdout"),
+        "{}",
+        err(&res)
+    );
+}
+
+#[test]
+fn remembers_workspace_setting_per_directory_and_not_in_other_dirs() {
+    let scratch = Scratch::new();
+    let project_first = scratch.dir.join("projects").join("first");
+    let http_dir = project_first.join("src").join("http");
+    let other_dir = scratch.dir.join("some-other-dir");
+    std::fs::create_dir_all(http_dir.join("users")).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+    std::fs::write(
+        http_dir.join("users").join("crud.http"),
+        "### List users\nGET https://api.test/users\n",
+    )
+    .unwrap();
+
+    // Start TUI from `projects/first` pointing at `./src/http` (fails on non-TTY after saving).
+    let mut cmd = scratch.command();
+    cmd.current_dir(&project_first)
+        .args(["ui", "./src/http", "-e", "demo", "--theme", "norton"])
+        .assert()
+        .code(1);
+
+    // Next run from `projects/first` without `-w` remembers `./src/http` directly
+    // (so collection is `users`, not `src/http/users`).
+    let mut list_first = scratch.command();
+    let out_first = out(&list_first
+        .current_dir(&project_first)
+        .args(["list"])
+        .assert()
+        .success());
+    assert!(out_first.contains("users"), "{out_first}");
+    assert!(!out_first.contains("src/http/users"), "{out_first}");
+
+    // Running from `some-other-dir` without `-w` does NOT load `projects/first`'s collection.
+    let mut list_other = scratch.command();
+    let out_other = out(&list_other
+        .current_dir(&other_dir)
+        .args(["list"])
+        .assert()
+        .success());
+    assert!(out_other.contains("no collections yet"), "{out_other}");
+}
+
+#[test]
+fn environment_specific_proxy_variables_appear_in_dry_run_only_for_that_env() {
+    let scratch = Scratch::new();
+    scratch.ok(&["new", "ping", "{{base_url}}/ping"]);
+    scratch.ok(&["env", "new", "direct"]);
+    scratch.ok(&["env", "set", "direct", "base_url", "https://api.test"]);
+    scratch.ok(&["env", "new", "corp"]);
+    scratch.ok(&["env", "set", "corp", "base_url", "https://api.test"]);
+    scratch.ok(&["env", "set", "corp", "http_proxy_host", "proxy.corp.local"]);
+    scratch.ok(&["env", "set", "corp", "http_proxy_port", "8080"]);
+
+    let corp_dry = out(&scratch.ok(&["run", "ping", "-e", "corp", "--dry-run"]));
+    assert!(
+        corp_dry.contains("proxy: http://proxy.corp.local:8080"),
+        "{corp_dry}"
+    );
+
+    let direct_dry = out(&scratch.ok(&["run", "ping", "-e", "direct", "--dry-run"]));
+    assert!(!direct_dry.contains("proxy:"), "{direct_dry}");
+}

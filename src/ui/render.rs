@@ -1046,6 +1046,12 @@ fn render_request_resolved(app: &App, palette: &ThemePalette) -> Vec<Line<'stati
                 ),
                 Span::raw(prepared.url.clone()),
             ]));
+            if let Some(proxy) = &prepared.proxy {
+                lines.push(Line::from(vec![
+                    Span::styled("proxy: ", palette.muted),
+                    Span::styled(proxy.clone(), palette.kv_key),
+                ]));
+            }
             lines.push(Line::from(""));
             if !prepared.headers.is_empty() {
                 for header in &prepared.headers {
@@ -3243,6 +3249,49 @@ mod tests {
         assert!(resp_text.contains("Tests (1/1)"), "{resp_text}");
         assert!(resp_text.contains("✓ ok"), "{resp_text}");
         assert!(resp_text.contains("hello from js"), "{resp_text}");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn resolved_tab_displays_environment_specific_proxy() {
+        let root = std::env::temp_dir().join(format!("yap-ui-proxy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("api")).unwrap();
+        std::fs::write(
+            root.join("http-client.env.json"),
+            r#"{
+  "direct": {
+    "base_url": "https://api.test"
+  },
+  "corp": {
+    "base_url": "https://api.test",
+    "http_proxy_host": "proxy.corp.local",
+    "http_proxy_port": 8080
+  }
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("api/health.http"),
+            "### Health\nGET {{base_url}}/health\n",
+        )
+        .unwrap();
+
+        let ws = crate::workspace::Workspace::load(&root).unwrap();
+        let mut app = App::load_workspace(ws, Some("corp")).unwrap();
+        app.enter_dir("api");
+        app.handle_key(KeyCode::Char('7'), KeyModifiers::NONE);
+
+        let corp_text = render(&app, 120, 24);
+        assert!(
+            corp_text.contains("proxy: http://proxy.corp.local:8080"),
+            "{corp_text}"
+        );
+
+        // Switch to `direct` environment: proxy disappears.
+        app.handle_key(KeyCode::Char('e'), KeyModifiers::NONE);
+        let direct_text = render(&app, 120, 24);
+        assert!(!direct_text.contains("proxy.corp.local"), "{direct_text}");
 
         std::fs::remove_dir_all(&root).ok();
     }

@@ -37,6 +37,8 @@ pub enum PrepareError {
         #[source]
         source: serde_json::Error,
     },
+    #[error("invalid proxy configuration: {0}")]
+    InvalidProxy(String),
 }
 
 pub type Result<T> = std::result::Result<T, PrepareError>;
@@ -50,6 +52,7 @@ pub struct PreparedRequest {
     pub body: Option<String>,
     pub timeout_ms: u64,
     pub follow_redirects: bool,
+    pub proxy: Option<String>,
 }
 
 pub fn prepare(req: &RequestDef, env: &Environment) -> Result<PreparedRequest> {
@@ -135,6 +138,7 @@ fn prepare_inner(
 
     let method = Method::from_bytes(req.method.trim().as_bytes())
         .map_err(|_| PrepareError::InvalidMethod(req.method.clone()))?;
+    let proxy = resolve_proxy(env)?;
 
     Ok(PreparedRequest {
         method,
@@ -143,7 +147,69 @@ fn prepare_inner(
         body,
         timeout_ms: req.timeout_ms,
         follow_redirects: req.follow_redirects,
+        proxy,
     })
+}
+
+/// Build an environment-specific proxy URL from `http_proxy_host` and
+/// `http_proxy_port` when present in `env`.
+fn resolve_proxy(env: &Environment) -> Result<Option<String>> {
+    let host = env
+        .get("http_proxy_host")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let port_raw = env
+        .get("http_proxy_port")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let Some(host) = host else {
+        return Ok(None);
+    };
+
+    let port = match port_raw {
+        Some(raw) => {
+            let parsed: u16 = raw
+                .parse()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| PrepareError::InvalidProxy(format!("invalid port `{raw}`")))?;
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let candidate = if host.contains("://") {
+        let mut parsed = Url::parse(host).map_err(|e| {
+            PrepareError::InvalidProxy(format!("`{host}` is not a valid proxy URL: {e}"))
+        })?;
+        if let Some(p) = port {
+            parsed.set_port(Some(p)).map_err(|_| {
+                PrepareError::InvalidProxy(format!("cannot set port {p} on proxy `{host}`"))
+            })?;
+        }
+        parsed.to_string()
+    } else {
+        let formatted_host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        let raw_url = match port {
+            Some(p) => format!("http://{formatted_host}:{p}"),
+            None => format!("http://{formatted_host}"),
+        };
+        Url::parse(&raw_url)
+            .map_err(|e| {
+                PrepareError::InvalidProxy(format!("`{raw_url}` is not a valid proxy URL: {e}"))
+            })?
+            .to_string()
+    };
+
+    let proxy_url = candidate.trim_end_matches('/').to_string();
+    reqwest::Proxy::all(&proxy_url)
+        .map_err(|e| PrepareError::InvalidProxy(format!("`{proxy_url}`: {e}")))?;
+    Ok(Some(proxy_url))
 }
 
 fn implied_content_type(lang: Option<BodyLang>) -> Option<&'static str> {
@@ -279,6 +345,10 @@ pub fn send(
         });
     if prepared.timeout_ms > 0 {
         builder = builder.timeout(Duration::from_millis(prepared.timeout_ms));
+    }
+    if let Some(proxy_url) = prepared.proxy.as_deref() {
+        let proxy = reqwest::Proxy::all(proxy_url).map_err(SendError::Client)?;
+        builder = builder.no_proxy().proxy(proxy);
     }
     let client = builder.build().map_err(SendError::Client)?;
 
@@ -706,5 +776,92 @@ mod tests {
         assert!(out.record.body.is_empty());
         assert_eq!(out.bytes, vec![0x00, 0x01, 0xff, 0xfe]);
         assert_eq!(out.record.size_bytes, 4);
+    }
+
+    #[test]
+    fn proxy_is_resolved_from_environment_variables() {
+        let r = req();
+
+        // No proxy variables -> None.
+        let p = prepare(&r, &env(&[])).unwrap();
+        assert_eq!(p.proxy, None);
+
+        // Host + port -> http://host:port.
+        let p = prepare(
+            &r,
+            &env(&[
+                ("http_proxy_host", "proxy.corp.local"),
+                ("http_proxy_port", "8080"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(p.proxy.as_deref(), Some("http://proxy.corp.local:8080"));
+
+        // Host only -> http://host.
+        let p = prepare(&r, &env(&[("http_proxy_host", "proxy.corp.local")])).unwrap();
+        assert_eq!(p.proxy.as_deref(), Some("http://proxy.corp.local"));
+
+        // Explicit scheme in host + port override.
+        let p = prepare(
+            &r,
+            &env(&[
+                ("http_proxy_host", "https://proxy.corp.local"),
+                ("http_proxy_port", "8443"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(p.proxy.as_deref(), Some("https://proxy.corp.local:8443"));
+
+        // IPv6 literal host + port.
+        let p = prepare(
+            &r,
+            &env(&[("http_proxy_host", "::1"), ("http_proxy_port", "3128")]),
+        )
+        .unwrap();
+        assert_eq!(p.proxy.as_deref(), Some("http://[::1]:3128"));
+
+        // Empty host with port set -> disabled (allows overriding $shared).
+        let p = prepare(
+            &r,
+            &env(&[("http_proxy_host", ""), ("http_proxy_port", "8080")]),
+        )
+        .unwrap();
+        assert_eq!(p.proxy, None);
+
+        // Invalid port is rejected at prepare time.
+        let err = prepare(
+            &r,
+            &env(&[
+                ("http_proxy_host", "proxy.corp.local"),
+                ("http_proxy_port", "not-a-port"),
+            ]),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PrepareError::InvalidProxy(_)));
+        assert!(err.to_string().contains("not-a-port"));
+    }
+
+    #[test]
+    fn send_routes_requests_through_configured_proxy() {
+        let proxy_server = TestServer::start(|_| OK_JSON.as_bytes().to_vec());
+        let parsed = Url::parse(&proxy_server.base).unwrap();
+        let host = parsed.host_str().unwrap().to_string();
+        let port = parsed.port().unwrap().to_string();
+
+        let mut r = RequestDef::new("via-proxy", "GET", "http://proxied.example/hello");
+        r.timeout_ms = 5_000;
+        let prepared = prepare(
+            &r,
+            &env(&[("http_proxy_host", &host), ("http_proxy_port", &port)]),
+        )
+        .unwrap();
+        let out = send(&prepared, "demo/via-proxy").unwrap();
+
+        assert_eq!(out.record.status, 200);
+        assert_eq!(server_seen(&proxy_server), vec!["http://proxied.example/hello"]);
+    }
+
+    fn server_seen(server: &TestServer) -> Vec<String> {
+        server.seen(1)
     }
 }

@@ -14,13 +14,14 @@ use yap::history;
 use yap::import;
 use yap::model::{Auth, Body, BodyLang, Collection, Environment, Header, RequestDef};
 use yap::output::{self, Palette};
-use yap::store::{Store, StoreError, slugify};
+use yap::store::{Store, StoreError, normalize_dir_path, slugify};
 use yap::ui::{self, Theme};
 use yap::workspace::Workspace;
 
 const DEFAULT_COLLECTION: &str = "default";
 
 const AFTER_HELP: &str = "examples:
+  yap                                         # open the terminal UI (default)
   yap new \"list users\" https://api.example.com/users -H \"Accept: application/json\"
   yap env new dev && yap env set dev base_url https://staging.example.com
   yap edit \"list users\" -u \"{{base_url}}/users\" -q page=2
@@ -48,7 +49,7 @@ pub(crate) struct Cli {
     )]
     pub workspace: Option<PathBuf>,
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -414,7 +415,7 @@ impl From<ThemeArg> for Theme {
     }
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub(crate) struct UiArgs {
     /// directory of JetBrains .http/.rest files to open (overrides auto-detection)
     path: Option<PathBuf>,
@@ -472,30 +473,61 @@ pub(crate) enum EnvCommand {
 pub struct Ctx {
     store: Store,
     workspace: Option<Workspace>,
+    workspace_arg: Option<PathBuf>,
+    cwd: Option<PathBuf>,
     palette: Palette,
+}
+
+fn resolve_against_cwd(path: &Path, cwd: Option<&Path>) -> PathBuf {
+    if path.is_relative()
+        && let Some(dir) = cwd
+    {
+        dir.join(path)
+    } else {
+        path.to_path_buf()
+    }
 }
 
 impl Ctx {
     pub fn new(no_color: bool, workspace_arg: Option<PathBuf>) -> Result<Ctx> {
         let store = Store::resolve()?;
         store.ensure_layout()?;
+        Self::new_in_dir(store, no_color, workspace_arg, std::env::current_dir().ok())
+    }
 
-        let explicit = workspace_arg.or_else(|| {
+    fn new_in_dir(
+        store: Store,
+        no_color: bool,
+        workspace_arg: Option<PathBuf>,
+        cwd: Option<PathBuf>,
+    ) -> Result<Ctx> {
+        let remembered = cwd
+            .as_deref()
+            .and_then(|dir| store.load_dir_settings(dir).ok().flatten());
+        let explicit = workspace_arg.clone().or_else(|| {
             std::env::var_os("YAP_WORKSPACE")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
         });
         let workspace = match explicit {
-            Some(dir) => Some(Workspace::load(&dir)?),
-            None => match std::env::current_dir() {
-                Ok(cwd) if Workspace::contains_http_files(&cwd) => Some(Workspace::load(&cwd)?),
-                _ => None,
+            Some(dir) => {
+                let resolved = resolve_against_cwd(&dir, cwd.as_deref());
+                Some(Workspace::load(&resolved)?)
+            }
+            None => match remembered.as_ref().and_then(|s| s.workspace.as_deref()) {
+                Some(dir) if dir.is_dir() => Some(Workspace::load(dir)?),
+                _ => match cwd.as_deref() {
+                    Some(dir) if Workspace::contains_http_files(dir) => Some(Workspace::load(dir)?),
+                    _ => None,
+                },
             },
         };
 
         Ok(Ctx {
             store,
             workspace,
+            workspace_arg,
+            cwd,
             palette: Palette::new(if no_color { Some(false) } else { None }),
         })
     }
@@ -891,26 +923,71 @@ impl Ctx {
         Ok(())
     }
 
-    fn cmd_ui(&self, args: UiArgs) -> Result<()> {
-        let workspace = match args.path {
-            Some(dir) => Some(Workspace::load(&dir)?),
-            None => self.workspace.clone(),
+    fn resolve_ui_options(&self, args: UiArgs) -> Result<ui::UiOptions> {
+        let saved = self
+            .cwd
+            .as_deref()
+            .and_then(|dir| self.store.load_dir_settings(dir).ok().flatten())
+            .unwrap_or_default();
+
+        let (workspace, explicit_ws) = match args.path {
+            Some(dir) => {
+                let resolved = resolve_against_cwd(&dir, self.cwd.as_deref());
+                (Some(Workspace::load(&resolved)?), Some(resolved))
+            }
+            None => {
+                let explicit = self
+                    .workspace_arg
+                    .as_deref()
+                    .map(|dir| resolve_against_cwd(dir, self.cwd.as_deref()));
+                (self.workspace.clone(), explicit)
+            }
         };
+
+        let env = args
+            .env
+            .clone()
+            .or_else(|| std::env::var("YAP_ENV").ok().filter(|v| !v.is_empty()))
+            .or_else(|| saved.env.clone());
+
         let theme = match args.theme {
             Some(t) => t.into(),
             None => match std::env::var("YAP_THEME") {
                 Ok(val) if !val.trim().is_empty() => Theme::parse(&val).map_err(anyhow::Error::msg)?,
-                _ => Theme::Default,
+                _ => saved
+                    .theme
+                    .as_deref()
+                    .and_then(|name| Theme::parse(name).ok())
+                    .unwrap_or(Theme::Default),
             },
         };
-        ui::run(
-            &self.store,
-            ui::UiOptions {
-                env: args.env,
-                workspace,
-                theme,
-            },
-        )
+
+        if let Some(cwd) = self.cwd.as_deref()
+            && (explicit_ws.is_some() || args.env.is_some() || args.theme.is_some())
+        {
+            let mut updated = saved;
+            if let Some(dir) = explicit_ws {
+                updated.workspace = Some(normalize_dir_path(&dir));
+            }
+            if let Some(env_name) = args.env {
+                updated.env = Some(env_name);
+            }
+            if let Some(theme_arg) = args.theme {
+                updated.theme = Some(Theme::from(theme_arg).name().to_string());
+            }
+            self.store.save_dir_settings(cwd, &updated)?;
+        }
+
+        Ok(ui::UiOptions {
+            env,
+            workspace,
+            theme,
+        })
+    }
+
+    fn cmd_ui(&self, args: UiArgs) -> Result<()> {
+        let options = self.resolve_ui_options(args)?;
+        ui::run(&self.store, options)
     }
 
     fn cmd_env(&self, command: EnvCommand) -> Result<()> {
@@ -1312,22 +1389,23 @@ impl Cli {
     pub fn run(self) -> Result<ExitCode> {
         let ctx = Ctx::new(self.no_color, self.workspace)?;
         match self.command {
-            Command::New(args) => ctx.cmd_new(args).map(|_| ExitCode::SUCCESS),
-            Command::List(args) => ctx.cmd_list(args).map(|_| ExitCode::SUCCESS),
-            Command::Show(args) => ctx.cmd_show(args).map(|_| ExitCode::SUCCESS),
-            Command::Edit(args) => ctx.cmd_edit(args).map(|_| ExitCode::SUCCESS),
-            Command::Rm(args) => ctx.cmd_rm(args).map(|_| ExitCode::SUCCESS),
-            Command::Ui(args) => ctx.cmd_ui(args).map(|_| ExitCode::SUCCESS),
-            Command::Import(args) => ctx.cmd_import(args).map(|_| ExitCode::SUCCESS),
-            Command::Env { command } => ctx.cmd_env(command).map(|_| ExitCode::SUCCESS),
-            Command::History(args) => ctx.cmd_history(args).map(|_| ExitCode::SUCCESS),
-            Command::ClearHistory => {
+            None => ctx.cmd_ui(UiArgs::default()).map(|_| ExitCode::SUCCESS),
+            Some(Command::New(args)) => ctx.cmd_new(args).map(|_| ExitCode::SUCCESS),
+            Some(Command::List(args)) => ctx.cmd_list(args).map(|_| ExitCode::SUCCESS),
+            Some(Command::Show(args)) => ctx.cmd_show(args).map(|_| ExitCode::SUCCESS),
+            Some(Command::Edit(args)) => ctx.cmd_edit(args).map(|_| ExitCode::SUCCESS),
+            Some(Command::Rm(args)) => ctx.cmd_rm(args).map(|_| ExitCode::SUCCESS),
+            Some(Command::Ui(args)) => ctx.cmd_ui(args).map(|_| ExitCode::SUCCESS),
+            Some(Command::Import(args)) => ctx.cmd_import(args).map(|_| ExitCode::SUCCESS),
+            Some(Command::Env { command }) => ctx.cmd_env(command).map(|_| ExitCode::SUCCESS),
+            Some(Command::History(args)) => ctx.cmd_history(args).map(|_| ExitCode::SUCCESS),
+            Some(Command::ClearHistory) => {
                 let count = history::len(&ctx.store)?;
                 history::clear(&ctx.store)?;
                 println!("cleared history ({count} entries)");
                 Ok(ExitCode::SUCCESS)
             }
-            Command::Run(args) => ctx.cmd_run(args),
+            Some(Command::Run(args)) => ctx.cmd_run(args),
         }
     }
 }
@@ -1351,6 +1429,8 @@ mod tests {
             Ctx {
                 store,
                 workspace: None,
+                workspace_arg: None,
+                cwd: None,
                 palette: Palette { enabled: false },
             },
             dir,
@@ -1380,7 +1460,7 @@ mod tests {
             "--no-redirect",
         ])
         .unwrap();
-        let Command::Run(args) = cli.command else {
+        let Some(Command::Run(args)) = cli.command else {
             panic!("expected a run command")
         };
         assert_eq!(args.target, "some-request");
@@ -1398,7 +1478,18 @@ mod tests {
     fn global_no_color_is_visible_before_dispatch() {
         let cli = Cli::try_parse_from(["yap", "--no-color", "list"]).unwrap();
         assert!(cli.no_color);
-        assert!(matches!(cli.command, Command::List(_)));
+        assert!(matches!(cli.command, Some(Command::List(_))));
+    }
+
+    #[test]
+    fn no_subcommand_parses_as_default_tui_launch() {
+        let cli = Cli::try_parse_from(["yap"]).unwrap();
+        assert!(cli.command.is_none());
+        assert!(cli.workspace.is_none());
+
+        let cli = Cli::try_parse_from(["yap", "-w", "examples/http-sample"]).unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(cli.workspace, Some(PathBuf::from("examples/http-sample")));
     }
 
     #[test]
@@ -1574,14 +1665,94 @@ mod tests {
     fn ui_theme_flag_parses_default_and_norton() {
         let cli = Cli::try_parse_from(["yap", "ui", "--theme", "norton"]).unwrap();
         match cli.command {
-            Command::Ui(args) => assert_eq!(args.theme, Some(ThemeArg::Norton)),
+            Some(Command::Ui(args)) => assert_eq!(args.theme, Some(ThemeArg::Norton)),
             _ => panic!("expected Ui command"),
         }
 
         let cli = Cli::try_parse_from(["yap", "ui", "--theme", "default"]).unwrap();
         match cli.command {
-            Command::Ui(args) => assert_eq!(args.theme, Some(ThemeArg::Default)),
+            Some(Command::Ui(args)) => assert_eq!(args.theme, Some(ThemeArg::Default)),
             _ => panic!("expected Ui command"),
         }
+    }
+
+    #[test]
+    fn ui_remembers_startup_settings_per_directory_and_isolates_other_dirs() {
+        let root = std::env::temp_dir().join(format!("yap-cli-mem-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(root.join("yap-home"));
+        store.ensure_layout().unwrap();
+
+        let project_first = root.join("projects").join("first");
+        let http_dir = project_first.join("src").join("http");
+        let other_dir = root.join("some-other-dir");
+        std::fs::create_dir_all(&http_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(
+            http_dir.join("users.http"),
+            "### List users\nGET https://api.test/users\n",
+        )
+        .unwrap();
+
+        // First run in `projects/first` with explicit `./src/http`, env, and theme.
+        let ctx1 =
+            Ctx::new_in_dir(store.clone(), true, None, Some(project_first.clone())).unwrap();
+        let opts1 = ctx1
+            .resolve_ui_options(UiArgs {
+                path: Some(PathBuf::from("./src/http")),
+                env: Some("dev".into()),
+                theme: Some(ThemeArg::Norton),
+            })
+            .unwrap();
+        assert_eq!(
+            opts1.workspace.as_ref().map(|w| normalize_dir_path(&w.root)),
+            Some(normalize_dir_path(&http_dir))
+        );
+        assert_eq!(opts1.env.as_deref(), Some("dev"));
+        assert_eq!(opts1.theme, Theme::Norton);
+
+        // Next run in `projects/first` with NO args automatically loads saved settings.
+        let ctx2 =
+            Ctx::new_in_dir(store.clone(), true, None, Some(project_first.clone())).unwrap();
+        let opts2 = ctx2.resolve_ui_options(UiArgs::default()).unwrap();
+        assert_eq!(
+            opts2.workspace.as_ref().map(|w| normalize_dir_path(&w.root)),
+            Some(normalize_dir_path(&http_dir))
+        );
+        assert_eq!(opts2.env.as_deref(), Some("dev"));
+        assert_eq!(opts2.theme, Theme::Norton);
+
+        // Updating just `-e staging` in `projects/first` preserves remembered workspace & theme.
+        let ctx3 =
+            Ctx::new_in_dir(store.clone(), true, None, Some(project_first.clone())).unwrap();
+        let opts3 = ctx3
+            .resolve_ui_options(UiArgs {
+                path: None,
+                env: Some("staging".into()),
+                theme: None,
+            })
+            .unwrap();
+        assert_eq!(
+            opts3.workspace.as_ref().map(|w| normalize_dir_path(&w.root)),
+            Some(normalize_dir_path(&http_dir))
+        );
+        assert_eq!(opts3.env.as_deref(), Some("staging"));
+        assert_eq!(opts3.theme, Theme::Norton);
+
+        // Running from `some-other-dir` with NO args uses nothing (no workspace, no env, default theme).
+        let ctx_other =
+            Ctx::new_in_dir(store.clone(), true, None, Some(other_dir.clone())).unwrap();
+        let opts_other = ctx_other.resolve_ui_options(UiArgs::default()).unwrap();
+        assert!(opts_other.workspace.is_none());
+        assert!(opts_other.env.is_none());
+        assert_eq!(opts_other.theme, Theme::Default);
+
+        // If the saved workspace directory is later removed, startup falls back gracefully.
+        std::fs::remove_dir_all(&http_dir).unwrap();
+        let ctx_deleted =
+            Ctx::new_in_dir(store.clone(), true, None, Some(project_first.clone())).unwrap();
+        let opts_deleted = ctx_deleted.resolve_ui_options(UiArgs::default()).unwrap();
+        assert!(opts_deleted.workspace.is_none());
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }
