@@ -14,6 +14,17 @@ use crate::model::{Auth, AuthLocation, BodyKind, BodyLang, Environment, Response
 use crate::script;
 use crate::template::{self, VarStatus};
 
+const fn shortcut_mod_long(macos: bool) -> &'static str {
+    if macos { "Cmd+" } else { "Ctrl+" }
+}
+
+const fn shortcut_mod_short(macos: bool) -> &'static str {
+    if macos { "⌘" } else { "^" }
+}
+
+const MOD_LONG: &str = shortcut_mod_long(cfg!(target_os = "macos"));
+const MOD_SHORT: &str = shortcut_mod_short(cfg!(target_os = "macos"));
+
 pub fn draw(frame: &mut Frame, app: &App) -> HitMap {
     let mut hit = HitMap::default();
     let palette = app.theme().palette();
@@ -652,7 +663,7 @@ fn draw_request(
                 Span::raw(" "),
                 Span::styled("Esc", palette.key_hint),
                 Span::raw(" apply  "),
-                Span::styled("Ctrl+S", palette.key_hint),
+                Span::styled(format!("{MOD_LONG}S"), palette.key_hint),
                 Span::raw(" apply & save  "),
                 Span::styled("Tab", palette.key_hint),
                 Span::raw(" next pane"),
@@ -920,7 +931,9 @@ fn render_request_body(
 
     let Some(body) = &entry.request.body else {
         return vec![
-            Line::from("(no request body — click or press b to edit inline, Ctrl+E for $EDITOR)")
+            Line::from(format!(
+                "(no request body — click or press b to edit inline, {MOD_LONG}E for $EDITOR)"
+            ))
                 .style(palette.muted),
         ];
     };
@@ -1100,7 +1113,7 @@ fn draw_response(
             .border_style(border_style);
         let hint = match app.message() {
             Some(message) => message.to_string(),
-            None => "press Ctrl+Enter to send the selected request".to_string(),
+            None => format!("press {MOD_LONG}Enter to send the selected request"),
         };
         frame.render_widget(
             Paragraph::new(hint)
@@ -2024,7 +2037,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, palette: &ThemePalette)
                 Span::raw(" "),
                 Span::styled("Esc", palette.key_hint),
                 Span::raw(" apply  "),
-                Span::styled("Ctrl+S", palette.key_hint),
+                Span::styled(format!("{MOD_LONG}S"), palette.key_hint),
                 Span::raw(" apply & save  "),
                 Span::styled("Arrows", palette.key_hint),
                 Span::raw(" move"),
@@ -2041,13 +2054,13 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, palette: &ThemePalette)
             Span::raw(" hdr/param  "),
             Span::styled("b/t", palette.key_hint),
             Span::raw(" body/type  "),
-            Span::styled("^E", palette.key_hint),
+            Span::styled(format!("{MOD_SHORT}E"), palette.key_hint),
             Span::raw(" $EDITOR  "),
-            Span::styled("^S", palette.key_hint),
+            Span::styled(format!("{MOD_SHORT}S"), palette.key_hint),
             Span::raw(" save  "),
-            Span::styled("^D", palette.key_hint),
+            Span::styled(format!("{MOD_SHORT}D"), palette.key_hint),
             Span::raw(" dup  "),
-            Span::styled("^Enter", palette.key_hint),
+            Span::styled(format!("{MOD_SHORT}Enter"), palette.key_hint),
             Span::raw(" send  "),
             Span::styled("e/E", palette.key_hint),
             Span::raw(" env  "),
@@ -2055,7 +2068,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, palette: &ThemePalette)
             Span::raw(" theme  "),
             Span::styled("R", palette.key_hint),
             Span::raw(" reload  "),
-            Span::styled("^B/\\", palette.key_hint),
+            Span::styled(format!("{MOD_SHORT}B/\\"), palette.key_hint),
             Span::raw(" sidebar  "),
             Span::styled("M", palette.key_hint),
             Span::raw(" mouse  "),
@@ -2075,13 +2088,13 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, palette: &ThemePalette)
             Span::raw(" tabs  "),
             Span::styled("m/u/a/i/b", palette.key_hint),
             Span::raw(" edit  "),
-            Span::styled("^S", palette.key_hint),
+            Span::styled(format!("{MOD_SHORT}S"), palette.key_hint),
             Span::raw(" save  "),
-            Span::styled("^D", palette.key_hint),
+            Span::styled(format!("{MOD_SHORT}D"), palette.key_hint),
             Span::raw(" dup  "),
             Span::styled("e/E", palette.key_hint),
             Span::raw(" env  "),
-            Span::styled("^Enter", palette.key_hint),
+            Span::styled(format!("{MOD_SHORT}Enter"), palette.key_hint),
             Span::raw(" send  "),
             Span::styled("?", palette.key_hint),
             Span::raw(" keys"),
@@ -2178,7 +2191,7 @@ mod tests {
         assert!(text.contains("list users"), "{text}");
         assert!(text.contains("GET"), "{text}");
         assert!(text.contains("https://api.test/users"), "{text}");
-        assert!(text.contains("press Ctrl+Enter"), "{text}");
+        assert!(text.contains(&format!("press {MOD_LONG}Enter")), "{text}");
     }
 
     #[test]
@@ -3245,5 +3258,13 @@ mod tests {
         assert!(resp_text.contains("hello from js"), "{resp_text}");
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn shortcut_labels_use_command_on_macos_and_ctrl_elsewhere() {
+        assert_eq!(shortcut_mod_long(true), "Cmd+");
+        assert_eq!(shortcut_mod_short(true), "⌘");
+        assert_eq!(shortcut_mod_long(false), "Ctrl+");
+        assert_eq!(shortcut_mod_short(false), "^");
     }
 }

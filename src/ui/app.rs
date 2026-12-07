@@ -2814,13 +2814,16 @@ impl App {
     // ---- keys --------------------------------------------------------------
 
     pub fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
-        if modifiers.contains(KeyModifiers::CONTROL) {
+        if modifiers.contains(KeyModifiers::CONTROL)
+            && !modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::META)
+            && matches!(code, KeyCode::Char('c' | 'C'))
+        {
+            self.flush_dirty_quietly();
+            self.quit = true;
+            return;
+        }
+        if has_shortcut_modifier(modifiers) {
             match code {
-                KeyCode::Char('c' | 'C') => {
-                    self.flush_dirty_quietly();
-                    self.quit = true;
-                    return;
-                }
                 KeyCode::Char('b' | 'B') => {
                     self.toggle_sidebar();
                     return;
@@ -2844,7 +2847,9 @@ impl App {
             return;
         }
         if self.method_picker_open {
-            self.handle_method_picker_key(code);
+            if !has_shortcut_modifier(modifiers) {
+                self.handle_method_picker_key(code);
+            }
             return;
         }
         if !matches!(self.edit, EditMode::None) {
@@ -2852,20 +2857,24 @@ impl App {
             return;
         }
         if self.env_picker_open {
-            self.handle_env_picker_key(code);
+            if !has_shortcut_modifier(modifiers) {
+                self.handle_env_picker_key(code);
+            }
             return;
         }
         if self.theme_picker_open {
-            self.handle_theme_picker_key(code);
+            if !has_shortcut_modifier(modifiers) {
+                self.handle_theme_picker_key(code);
+            }
             return;
         }
         if self.filtering {
-            self.handle_filter_key(code);
+            self.handle_filter_key(code, modifiers);
             return;
         }
         self.message = None;
 
-        if modifiers.contains(KeyModifiers::CONTROL) {
+        if has_shortcut_modifier(modifiers) {
             match code {
                 KeyCode::Char('s' | 'S') => self.save_selected(),
                 KeyCode::Char('d' | 'D') => self.duplicate_selected_request(),
@@ -3456,71 +3465,83 @@ impl App {
         let mut mode = std::mem::replace(&mut self.edit, EditMode::None);
         match &mut mode {
             EditMode::None => {}
-            EditMode::Url { value, cursor } => match code {
-                KeyCode::Esc => {
-                    self.note("URL edit cancelled");
-                }
-                KeyCode::Up | KeyCode::Down => {
+            EditMode::Url { value, cursor } => {
+                if has_shortcut_modifier(modifiers) {
                     self.edit = mode;
-                    self.open_method_picker();
+                    return;
                 }
-                KeyCode::Tab | KeyCode::BackTab => {
-                    let trimmed = value.trim().to_string();
-                    if !trimmed.is_empty()
-                        && let Some(idx) = self.selected_entry_index()
-                        && self.entries[idx].request.url != trimmed
-                    {
-                        self.entries[idx].request.url = trimmed;
-                        self.mark_dirty(idx);
-                        self.recompute_prepared();
+                match code {
+                    KeyCode::Esc => {
+                        self.note("URL edit cancelled");
                     }
-                    if code == KeyCode::Tab {
-                        self.next_focus();
-                    } else {
-                        self.prev_focus();
-                    }
-                }
-                KeyCode::Enter => {
-                    let trimmed = value.trim().to_string();
-                    if trimmed.is_empty() {
-                        self.note("URL cannot be empty");
+                    KeyCode::Up | KeyCode::Down => {
                         self.edit = mode;
-                        return;
+                        self.open_method_picker();
                     }
-                    if let Some(idx) = self.selected_entry_index() {
-                        self.entries[idx].request.url = trimmed;
-                        self.mark_dirty(idx);
-                        self.recompute_prepared();
-                        self.note("URL updated");
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        let trimmed = value.trim().to_string();
+                        if !trimmed.is_empty()
+                            && let Some(idx) = self.selected_entry_index()
+                            && self.entries[idx].request.url != trimmed
+                        {
+                            self.entries[idx].request.url = trimmed;
+                            self.mark_dirty(idx);
+                            self.recompute_prepared();
+                        }
+                        if code == KeyCode::Tab {
+                            self.next_focus();
+                        } else {
+                            self.prev_focus();
+                        }
+                    }
+                    KeyCode::Enter => {
+                        let trimmed = value.trim().to_string();
+                        if trimmed.is_empty() {
+                            self.note("URL cannot be empty");
+                            self.edit = mode;
+                            return;
+                        }
+                        if let Some(idx) = self.selected_entry_index() {
+                            self.entries[idx].request.url = trimmed;
+                            self.mark_dirty(idx);
+                            self.recompute_prepared();
+                            self.note("URL updated");
+                        }
+                    }
+                    _ => {
+                        apply_single_line_key(value, cursor, code, modifiers);
+                        self.edit = mode;
                     }
                 }
-                _ => {
-                    apply_single_line_key(value, cursor, code, modifiers);
-                    self.edit = mode;
-                }
-            },
+            }
             EditMode::Kv {
                 target,
                 row,
                 value,
                 cursor,
-            } => match code {
-                KeyCode::Esc => {
-                    self.note("edit cancelled");
+            } => {
+                if has_shortcut_modifier(modifiers) {
+                    self.edit = mode;
+                    return;
                 }
-                KeyCode::Enter => {
-                    let target = *target;
-                    let row = *row;
-                    let raw = value.clone();
-                    if !self.commit_kv_edit(target, row, &raw) {
+                match code {
+                    KeyCode::Esc => {
+                        self.note("edit cancelled");
+                    }
+                    KeyCode::Enter => {
+                        let target = *target;
+                        let row = *row;
+                        let raw = value.clone();
+                        if !self.commit_kv_edit(target, row, &raw) {
+                            self.edit = mode;
+                        }
+                    }
+                    _ => {
+                        apply_single_line_key(value, cursor, code, modifiers);
                         self.edit = mode;
                     }
                 }
-                _ => {
-                    apply_single_line_key(value, cursor, code, modifiers);
-                    self.edit = mode;
-                }
-            },
+            }
             EditMode::Body {
                 target,
                 lines,
@@ -3528,12 +3549,16 @@ impl App {
                 col,
             } => {
                 let target = *target;
-                if code == KeyCode::Char('s') && modifiers.contains(KeyModifiers::CONTROL) {
+                if matches!(code, KeyCode::Char('s' | 'S')) && has_shortcut_modifier(modifiers) {
                     let content = lines.join("\n");
                     self.commit_text_edit(target, content, "body updated");
                     if target != TextTarget::Global {
                         self.save_selected();
                     }
+                    return;
+                }
+                if has_shortcut_modifier(modifiers) {
+                    self.edit = mode;
                     return;
                 }
                 match code {
@@ -3611,7 +3636,7 @@ impl App {
                         }
                         return;
                     }
-                    KeyCode::Char(ch) if !modifiers.contains(KeyModifiers::CONTROL) => {
+                    KeyCode::Char(ch) if !has_shortcut_modifier(modifiers) => {
                         insert_char_at(&mut lines[*row], *col, ch);
                         *col += 1;
                     }
@@ -3737,6 +3762,10 @@ impl App {
         let Some(mut step) = self.add_dialog.take() else {
             return;
         };
+        if has_shortcut_modifier(modifiers) {
+            self.add_dialog = Some(step);
+            return;
+        }
         match &mut step {
             AddStep::Choose { options, cursor } => {
                 let total = options.len();
@@ -3905,7 +3934,10 @@ impl App {
         }
     }
 
-    fn handle_filter_key(&mut self, code: KeyCode) {
+    fn handle_filter_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        if has_shortcut_modifier(modifiers) {
+            return;
+        }
         match code {
             KeyCode::Esc => {
                 // first Esc clears the text, second leaves filter mode
@@ -4029,6 +4061,16 @@ fn split_at_char(s: &str, char_idx: usize) -> (&str, &str) {
     s.split_at(byte_idx)
 }
 
+/// Whether `modifiers` carries a primary shortcut modifier.
+///
+/// On macOS, shortcuts use the Command key (`SUPER`, or `META` in some
+/// terminal configurations). `CONTROL` is also accepted everywhere so terminals
+/// that do not forward Command (such as Apple Terminal.app or tmux) continue to
+/// work. `Ctrl+C` quit is handled separately so `Cmd+C` never quits the UI.
+fn has_shortcut_modifier(modifiers: KeyModifiers) -> bool {
+    modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::META)
+}
+
 fn apply_single_line_key(
     value: &mut String,
     cursor: &mut usize,
@@ -4051,7 +4093,7 @@ fn apply_single_line_key(
                 remove_char_at(value, *cursor);
             }
         }
-        KeyCode::Char(ch) if !modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Char(ch) if !has_shortcut_modifier(modifiers) => {
             insert_char_at(value, *cursor, ch);
             *cursor += 1;
         }
@@ -4816,6 +4858,103 @@ DELETE {{host}}/{{api}}/users/9
         app_handle(&mut app, KeyCode::Enter); // back to root (`users/` selected)
         app_handle(&mut app, KeyCode::Delete);
         assert_eq!(app.entry_count(), 1);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn command_key_shortcuts_work_for_macos_and_do_not_leak_chars_or_quit() {
+        let root = std::env::temp_dir().join(format!("yap-ui-cmd-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("users")).unwrap();
+        fs::write(
+            root.join("users/crud.http"),
+            "### List users\nGET https://api.test/users\n\n{\"ok\":true}\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(&root).unwrap();
+        let mut app = App::load_workspace(ws, None).unwrap();
+        app.enter_dir("users");
+
+        // Cmd+B toggles sidebar globally (including SUPER and META).
+        assert!(!app.sidebar_collapsed());
+        app.handle_key(KeyCode::Char('b'), KeyModifiers::SUPER);
+        assert!(app.sidebar_collapsed());
+        app.handle_key(KeyCode::Char('B'), KeyModifiers::META);
+        assert!(!app.sidebar_collapsed());
+
+        // Cmd+Enter sends from any pane and commits active edits.
+        app_handle(&mut app, KeyCode::Char('u'));
+        assert!(matches!(app.edit_mode(), EditMode::Url { .. }));
+        // Unhandled Cmd+<char> must not insert text into URL editor.
+        app.handle_key(KeyCode::Char('z'), KeyModifiers::SUPER);
+        assert!(
+            matches!(app.edit_mode(), EditMode::Url { value, .. } if value == "https://api.test/users")
+        );
+        app.handle_key(KeyCode::Enter, KeyModifiers::SUPER);
+        assert!(matches!(app.edit_mode(), EditMode::None));
+        assert!(app.take_run_request().is_some());
+
+        // Cmd+S in Body edit mode commits and saves, and unhandled Cmd+<char> does not insert text.
+        app_handle(&mut app, KeyCode::Char('b'));
+        assert!(matches!(app.edit_mode(), EditMode::Body { .. }));
+        app.handle_key(KeyCode::Char('x'), KeyModifiers::SUPER);
+        app.handle_key(KeyCode::Char('!'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('s'), KeyModifiers::SUPER);
+        assert!(matches!(app.edit_mode(), EditMode::None));
+        assert!(!app.selected_is_dirty());
+        let saved = fs::read_to_string(root.join("users/crud.http")).unwrap();
+        assert!(saved.contains("{\"ok\":true}!"), "{saved}");
+        assert!(!saved.contains('x'), "{saved}");
+
+        // Cmd+E requests external editor.
+        app.handle_key(KeyCode::Char('e'), KeyModifiers::SUPER);
+        assert!(app.take_editor_request().is_some());
+
+        // Cmd+D duplicates the selected request.
+        assert_eq!(app.entry_count(), 1);
+        app.handle_key(KeyCode::Char('d'), KeyModifiers::SUPER);
+        assert_eq!(app.entry_count(), 2);
+
+        // Cmd+S in normal mode saves dirty edits.
+        app_handle(&mut app, KeyCode::Char('m')); // change method -> dirty
+        assert!(app.selected_is_dirty());
+        app.handle_key(KeyCode::Char('S'), KeyModifiers::SUPER);
+        assert!(!app.selected_is_dirty());
+
+        // Cmd+C must NOT quit (only Ctrl+C quits) and must NOT trigger bare `c` (clear_response).
+        app.finish_request(ResponseRecord {
+            timestamp: "2024-01-01T00:00:00Z".into(),
+            request_ref: "users/List users".into(),
+            method: "GET".into(),
+            url: "https://api.test/users".into(),
+            final_url: "https://api.test/users".into(),
+            status: 200,
+            status_text: "OK".into(),
+            elapsed_ms: 5,
+            size_bytes: 2,
+            content_type: Some("text/plain".into()),
+            headers: vec![],
+            body_kind: crate::model::BodyKind::Text,
+            body: "ok".into(),
+        });
+        assert!(app.response().is_some());
+        app.handle_key(KeyCode::Char('c'), KeyModifiers::SUPER);
+        assert!(!app.quit);
+        assert!(app.response().is_some());
+
+        // Unhandled Cmd+<char> in filter mode must not append to filter.
+        app_handle(&mut app, KeyCode::Char('/'));
+        assert!(app.is_filtering());
+        app.handle_key(KeyCode::Char('a'), KeyModifiers::SUPER);
+        assert_eq!(app.filter(), "");
+        app.handle_key(KeyCode::Char('b'), KeyModifiers::SUPER);
+        assert!(app.sidebar_collapsed());
+        app_handle(&mut app, KeyCode::Esc);
+
+        // Ctrl+C still quits.
+        app.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.quit);
 
         fs::remove_dir_all(&root).ok();
     }

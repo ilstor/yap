@@ -20,8 +20,10 @@ use std::time::Duration;
 use anyhow::Result;
 use ratatui::crossterm::ExecutableCommand;
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
+use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 
 use crate::engine;
 use crate::model::ResponseRecord;
@@ -51,6 +53,23 @@ enum WorkerMessage {
 /// long enough that an idle UI costs nothing.
 const TICK: Duration = Duration::from_millis(60);
 
+/// Enable Kitty keyboard protocol disambiguation when the terminal supports it.
+///
+/// This allows terminals on macOS (Ghostty, Kitty, WezTerm, Alacritty, iTerm2,
+/// etc.) to report `Command` (`SUPER`) shortcuts and modified `Enter` keys
+/// (`Cmd+Enter` / `Ctrl+Enter`) instead of collapsing them to plain characters.
+const KEYBOARD_ENHANCEMENT_FLAGS: KeyboardEnhancementFlags =
+    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
+
+fn enable_keyboard_enhancement() -> bool {
+    if !matches!(supports_keyboard_enhancement(), Ok(true)) {
+        return false;
+    }
+    std::io::stdout()
+        .execute(PushKeyboardEnhancementFlags(KEYBOARD_ENHANCEMENT_FLAGS))
+        .is_ok()
+}
+
 pub fn run(store: &Store, options: UiOptions) -> Result<()> {
     // crossterm is perfectly happy to "enter the alternate screen" on a pipe,
     // which leaves a draw loop spinning forever with nobody watching
@@ -75,18 +94,26 @@ pub fn run(store: &Store, options: UiOptions) -> Result<()> {
             return Err(anyhow::Error::new(error).context("could not take over the terminal"));
         }
     };
+    let keyboard_enhanced = enable_keyboard_enhancement();
     if app.mouse_capture() {
         let _ = std::io::stdout().execute(EnableMouseCapture);
     }
-    let result = event_loop(&mut terminal, &mut app);
-    // whatever happened above, mouse capture and terminal go back to normal
+    let result = event_loop(&mut terminal, &mut app, keyboard_enhanced);
+    // whatever happened above, keyboard enhancement, mouse capture and terminal go back to normal
+    if keyboard_enhanced {
+        let _ = std::io::stdout().execute(PopKeyboardEnhancementFlags);
+    }
     let _ = std::io::stdout().execute(DisableMouseCapture);
     ratatui::restore();
     result?;
     Ok(())
 }
 
-fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io::Result<()> {
+fn event_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    keyboard_enhanced: bool,
+) -> std::io::Result<()> {
     let (tx, rx) = mpsc::channel::<WorkerMessage>();
     let mut worker: Option<thread::JoinHandle<()>> = None;
     let mut hit_map = app::HitMap::default();
@@ -190,12 +217,19 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> std::io
         }
 
         if let Some((content, ext)) = app.take_editor_request() {
+            if keyboard_enhanced {
+                let _ = std::io::stdout().execute(PopKeyboardEnhancementFlags);
+            }
             if mouse_enabled {
                 let _ = std::io::stdout().execute(DisableMouseCapture);
             }
             ratatui::restore();
             let edit_result = run_external_editor(&content, &ext);
             *terminal = ratatui::try_init()?;
+            if keyboard_enhanced {
+                let _ = std::io::stdout()
+                    .execute(PushKeyboardEnhancementFlags(KEYBOARD_ENHANCEMENT_FLAGS));
+            }
             if app.mouse_capture() {
                 let _ = std::io::stdout().execute(EnableMouseCapture);
             }
