@@ -722,3 +722,81 @@ fn environment_specific_proxy_variables_appear_in_dry_run_only_for_that_env() {
     let direct_dry = out(&scratch.ok(&["run", "ping", "-e", "direct", "--dry-run"]));
     assert!(!direct_dry.contains("proxy:"), "{direct_dry}");
 }
+
+#[test]
+fn debug_flag_dumps_request_response_and_proxy_to_cwd_log() {
+    let scratch = Scratch::new();
+    let server = canned_server(OK_JSON.to_vec());
+    let url = format!("{server}/items?page=2");
+
+    let run = scratch.ok(&[
+        "--debug",
+        "run",
+        &url,
+        "-m",
+        "POST",
+        "-H",
+        "X-Debug-Test: yes",
+        "-d",
+        r#"{"name":"ada"}"#,
+        "--body-lang",
+        "json",
+    ]);
+    assert!(
+        err(&run).contains("yap-debug.log"),
+        "expected stderr to mention log path, got: {}",
+        err(&run)
+    );
+
+    let log_path = scratch.dir.join("yap-debug.log");
+    assert!(log_path.is_file(), "expected yap-debug.log in cwd");
+    let log = std::fs::read_to_string(&log_path).unwrap();
+
+    assert!(log.contains("yap debug session started at"), "{log}");
+    assert!(log.contains("[#1] >>> REQUEST"), "{log}");
+    assert!(log.contains("Method:           POST"), "{log}");
+    assert!(log.contains(&format!("URL:              {url}")), "{log}");
+    assert!(log.contains("Proxy:"), "{log}");
+    assert!(log.contains("Proxy-Source:"), "{log}");
+    assert!(log.contains("x-debug-test: yes"), "{log}");
+    assert!(log.contains("content-type: application/json"), "{log}");
+    assert!(log.contains(r#"{"name":"ada"}"#), "{log}");
+    assert!(log.contains("[#1] <<< RESPONSE"), "{log}");
+    assert!(log.contains("Status:           200 OK"), "{log}");
+    assert!(log.contains("x-trace: t-1"), "{log}");
+    assert!(log.contains(r#"{"ok": true}"#), "{log}");
+}
+
+#[test]
+fn debug_flag_dumps_configured_proxy_and_connection_error() {
+    let scratch = Scratch::new();
+
+    // Reserve and close a local port so the proxy connection fails immediately.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = listener.local_addr().unwrap().port().to_string();
+    drop(listener);
+
+    scratch.ok(&["new", "blocked", "http://unreachable.example/check"]);
+    scratch.ok(&["env", "new", "corp"]);
+    scratch.ok(&["env", "set", "corp", "http_proxy_host", "127.0.0.1"]);
+    scratch.ok(&["env", "set", "corp", "http_proxy_port", &dead_port]);
+
+    let failed = scratch.fail(&["run", "blocked", "-e", "corp", "--timeout", "2000", "--debug"]);
+    assert!(err(&failed).contains("yap-debug.log"), "{}", err(&failed));
+
+    let log_path = scratch.dir.join("yap-debug.log");
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains("[#1] >>> REQUEST"), "{log}");
+    assert!(
+        log.contains("URL:              http://unreachable.example/check"),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!("Proxy:            http://127.0.0.1:{dead_port}")),
+        "{log}"
+    );
+    assert!(log.contains("yap environment"), "{log}");
+    assert!(log.contains("[#1] !!! ERROR"), "{log}");
+    assert!(log.contains("Stage:            send"), "{log}");
+    assert!(log.contains("Cause-Chain:"), "{log}");
+}

@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use anyhow::{Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 
+use yap::debug_log::{self, DebugLog, SessionInfo};
 use yap::engine;
 use yap::fmt;
 use yap::fmt::truncate;
@@ -48,6 +49,12 @@ pub(crate) struct Cli {
         help = "directory of JetBrains .http/.rest files (auto-detected in cwd, or set YAP_WORKSPACE)"
     )]
     pub workspace: Option<PathBuf>,
+    #[arg(
+        long,
+        global = true,
+        help = "dump all requests, responses, proxy info, and errors to yap-debug.log in the current directory"
+    )]
+    pub debug: bool,
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -475,6 +482,7 @@ pub struct Ctx {
     workspace: Option<Workspace>,
     cwd: Option<PathBuf>,
     palette: Palette,
+    debug_log: Option<DebugLog>,
 }
 
 fn resolve_against_cwd(path: &Path, cwd: Option<&Path>) -> PathBuf {
@@ -488,17 +496,41 @@ fn resolve_against_cwd(path: &Path, cwd: Option<&Path>) -> PathBuf {
 }
 
 impl Ctx {
-    pub fn new(no_color: bool, workspace_arg: Option<PathBuf>) -> Result<Ctx> {
+    pub fn new(
+        no_color: bool,
+        workspace_arg: Option<PathBuf>,
+        debug: bool,
+        mode: &str,
+    ) -> Result<Ctx> {
         let store = Store::resolve()?;
         store.ensure_layout()?;
-        Self::new_in_dir(store, no_color, workspace_arg, std::env::current_dir().ok())
+        Self::new_in_dir_with_debug(
+            store,
+            no_color,
+            workspace_arg,
+            std::env::current_dir().ok(),
+            debug,
+            mode,
+        )
     }
 
+    #[cfg(test)]
     fn new_in_dir(
         store: Store,
         no_color: bool,
         workspace_arg: Option<PathBuf>,
         cwd: Option<PathBuf>,
+    ) -> Result<Ctx> {
+        Self::new_in_dir_with_debug(store, no_color, workspace_arg, cwd, false, "cli")
+    }
+
+    fn new_in_dir_with_debug(
+        store: Store,
+        no_color: bool,
+        workspace_arg: Option<PathBuf>,
+        cwd: Option<PathBuf>,
+        debug: bool,
+        mode: &str,
     ) -> Result<Ctx> {
         let remembered = cwd
             .as_deref()
@@ -522,11 +554,30 @@ impl Ctx {
             },
         };
 
+        let debug_log = if debug {
+            let log_path = cwd
+                .as_deref()
+                .map(|dir| dir.join(debug_log::DEFAULT_LOG_FILENAME))
+                .unwrap_or_else(|| PathBuf::from(debug_log::DEFAULT_LOG_FILENAME));
+            let session = SessionInfo {
+                cwd: cwd.clone(),
+                workspace: workspace.as_ref().map(|w| w.root.clone()),
+                mode: mode.to_string(),
+            };
+            let log = DebugLog::open(&log_path, &session).map_err(|e| {
+                anyhow::anyhow!("could not open debug log {}: {e}", log_path.display())
+            })?;
+            Some(log)
+        } else {
+            None
+        };
+
         Ok(Ctx {
             store,
             workspace,
             cwd,
             palette: Palette::new(if no_color { Some(false) } else { None }),
+            debug_log,
         })
     }
 
@@ -972,6 +1023,7 @@ impl Ctx {
             workspace,
             folder,
             theme,
+            debug_log: self.debug_log.clone(),
         })
     }
 
@@ -1133,15 +1185,23 @@ impl Ctx {
     }
 
     fn cmd_run(&self, args: RunArgs) -> Result<ExitCode> {
+        if let Some(log) = &self.debug_log {
+            eprintln!(
+                "{}",
+                self.palette
+                    .dim(&format!("debug log: {}", log.path().display()))
+            );
+        }
+
         let ad_hoc = looks_like_url(&args.target);
-        let (prepared, source, skipped_scripts) =
+        let prepared_result: Result<(engine::PreparedRequest, String, usize)> = (|| {
             if let (false, Some(ws)) = (ad_hoc, &self.workspace) {
                 let idx = ws.find_target(&args.target, args.scope.collection.as_deref())?;
                 let http_req = ws.http_request(idx);
                 let script_count = http_req.pre_scripts.len() + http_req.post_scripts.len();
                 let prepared =
                     ws.prepare_request(idx, args.env.as_deref(), |req| args.spec.apply(req))?;
-                (prepared, ws.display_ref(idx), script_count)
+                Ok((prepared, ws.display_ref(idx), script_count))
             } else {
                 let (request, source) = if ad_hoc {
                     let mut request = RequestDef::new("ad-hoc", "GET", &args.target);
@@ -1163,8 +1223,19 @@ impl Ctx {
                     self.load_env(args.env.as_deref())?
                 };
                 let prepared = engine::prepare(&request, &env)?;
-                (prepared, source, 0)
-            };
+                Ok((prepared, source, 0))
+            }
+        })();
+
+        let (prepared, source, skipped_scripts) = match prepared_result {
+            Ok(ok) => ok,
+            Err(err) => {
+                if let Some(log) = &self.debug_log {
+                    log.log_prepare_error(&args.target, &err.to_string());
+                }
+                return Err(err);
+            }
+        };
 
         if skipped_scripts > 0 && !args.json && !args.quiet {
             eprintln!(
@@ -1177,11 +1248,26 @@ impl Ctx {
         }
 
         if args.dry_run {
+            if let Some(log) = &self.debug_log {
+                let proxy_auth = prepared
+                    .headers
+                    .iter()
+                    .find(|h| h.name.eq_ignore_ascii_case("proxy-authorization"))
+                    .map(|h| h.value.as_str());
+                let proxy_report = debug_log::resolve_proxy_report(
+                    &prepared,
+                    proxy_auth,
+                    &debug_log::current_process_env(),
+                );
+                log.log_dry_run(&prepared, &source, &proxy_report);
+            }
             output::print_prepared(&self.palette, &prepared);
             return Ok(ExitCode::SUCCESS);
         }
 
-        let executed = engine::send(&prepared, &source).map_err(send_failure)?;
+        let executed =
+            engine::send_with_debug(&prepared, &source, self.debug_log.as_ref())
+                .map_err(send_failure)?;
         let record = &executed.record;
 
         if args.json {
@@ -1386,7 +1472,11 @@ fn print_diff(palette: &Palette, before: &RequestDef, after: &RequestDef) {
 
 impl Cli {
     pub fn run(self) -> Result<ExitCode> {
-        let ctx = Ctx::new(self.no_color, self.workspace)?;
+        let mode = match &self.command {
+            None | Some(Command::Ui(_)) => "tui",
+            _ => "cli",
+        };
+        let ctx = Ctx::new(self.no_color, self.workspace, self.debug, mode)?;
         match self.command {
             None => ctx.cmd_ui(UiArgs::default()).map(|_| ExitCode::SUCCESS),
             Some(Command::New(args)) => ctx.cmd_new(args).map(|_| ExitCode::SUCCESS),
@@ -1430,6 +1520,7 @@ mod tests {
                 workspace: None,
                 cwd: None,
                 palette: Palette { enabled: false },
+                debug_log: None,
             },
             dir,
         )
@@ -1477,6 +1568,46 @@ mod tests {
         let cli = Cli::try_parse_from(["yap", "--no-color", "list"]).unwrap();
         assert!(cli.no_color);
         assert!(matches!(cli.command, Some(Command::List(_))));
+    }
+
+    #[test]
+    fn global_debug_flag_works_with_tui_and_subcommands() {
+        let cli = Cli::try_parse_from(["yap", "--debug"]).unwrap();
+        assert!(cli.debug);
+        assert!(cli.command.is_none());
+
+        let cli = Cli::try_parse_from(["yap", "--debug", "run", "https://example.com"]).unwrap();
+        assert!(cli.debug);
+        assert!(matches!(cli.command, Some(Command::Run(_))));
+
+        let cli = Cli::try_parse_from(["yap", "run", "https://example.com", "--debug"]).unwrap();
+        assert!(cli.debug);
+        assert!(matches!(cli.command, Some(Command::Run(_))));
+
+        let cli = Cli::try_parse_from(["yap", "ui", "--debug"]).unwrap();
+        assert!(cli.debug);
+        assert!(matches!(cli.command, Some(Command::Ui(_))));
+    }
+
+    #[test]
+    fn debug_ctx_creates_log_in_cwd_and_passes_to_ui_options() {
+        let root = std::env::temp_dir().join(format!("yap-cli-dbg-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(root.join("yap-home"));
+        store.ensure_layout().unwrap();
+        let cwd = root.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let ctx = Ctx::new_in_dir_with_debug(store, true, None, Some(cwd.clone()), true, "tui")
+            .unwrap();
+        let expected_path = cwd.join(debug_log::DEFAULT_LOG_FILENAME);
+        assert!(expected_path.is_file());
+        let opts = ctx.resolve_ui_options(UiArgs::default()).unwrap();
+        assert_eq!(
+            opts.debug_log.as_ref().map(|l| l.path()),
+            Some(expected_path.as_path())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

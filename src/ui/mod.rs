@@ -25,6 +25,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 
+use crate::debug_log::DebugLog;
 use crate::engine;
 use crate::model::ResponseRecord;
 use crate::script::{self, ScriptOutcome};
@@ -38,6 +39,7 @@ pub struct UiOptions {
     pub workspace: Option<Workspace>,
     pub folder: Option<String>,
     pub theme: Theme,
+    pub debug_log: Option<DebugLog>,
 }
 
 /// Build an initialized [`App`] from resolved [`UiOptions`].
@@ -96,7 +98,11 @@ pub fn run(store: &Store, options: UiOptions) -> Result<DirSettings> {
         );
     }
 
+    let debug_log = options.debug_log.clone();
     let mut app = build_app(store, options)?;
+    if let Some(log) = &debug_log {
+        app.note(&format!("debug log: {}", log.path().display()));
+    }
 
     // installs raw mode, the alternate screen and a panic hook that puts the
     // terminal back the way it was found. try_init rather than init so that a
@@ -111,7 +117,7 @@ pub fn run(store: &Store, options: UiOptions) -> Result<DirSettings> {
     if app.mouse_capture() {
         let _ = std::io::stdout().execute(EnableMouseCapture);
     }
-    let result = event_loop(&mut terminal, &mut app, keyboard_enhanced);
+    let result = event_loop(&mut terminal, &mut app, keyboard_enhanced, debug_log);
     // whatever happened above, keyboard enhancement, mouse capture and terminal go back to normal
     if keyboard_enhanced {
         let _ = std::io::stdout().execute(PopKeyboardEnhancementFlags);
@@ -126,6 +132,7 @@ fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
     keyboard_enhanced: bool,
+    debug_log: Option<DebugLog>,
 ) -> std::io::Result<()> {
     let (tx, rx) = mpsc::channel::<WorkerMessage>();
     let mut worker: Option<thread::JoinHandle<()>> = None;
@@ -177,6 +184,7 @@ fn event_loop(
                 app.note("a request is already running; yap cannot cancel one yet");
             } else {
                 let tx = tx.clone();
+                let worker_debug_log = debug_log.clone();
                 worker = Some(thread::spawn(move || {
                     let mut pre_outcome = script::run_pre_scripts(
                         &job.global_scripts,
@@ -202,7 +210,11 @@ fn event_loop(
                     };
 
                     let message = match prepared {
-                        Ok(prepared) => match engine::send(&prepared, &job.source_ref) {
+                        Ok(prepared) => match engine::send_with_debug(
+                            &prepared,
+                            &job.source_ref,
+                            worker_debug_log.as_ref(),
+                        ) {
                             Ok(executed) => {
                                 let post_outcome = script::run_post_scripts(
                                     &job.post_scripts,
@@ -221,7 +233,12 @@ fn event_loop(
                             }
                             Err(error) => WorkerMessage::Failed(error.to_string()),
                         },
-                        Err(error) => WorkerMessage::Failed(error.to_string()),
+                        Err(error) => {
+                            if let Some(log) = &worker_debug_log {
+                                log.log_prepare_error(&job.source_ref, &error.to_string());
+                            }
+                            WorkerMessage::Failed(error.to_string())
+                        }
                     };
                     let _ = tx.send(message);
                 }));

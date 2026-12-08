@@ -8,6 +8,7 @@
 //! the exact URL, headers and body that will go out, and `engine::send` is the
 //! only function that touches a socket.
 
+pub mod debug_log;
 pub mod engine;
 pub mod fmt;
 pub mod history;

@@ -148,7 +148,9 @@ The TUI uses a Postman-style layout with both **keyboard** and **mouse** support
 | `yap history` / `yap clear-history` | view or clear recent responses |
 
 Global flags: `-w, --workspace <dir>` (or `YAP_WORKSPACE`) selects a `.http` workspace;
-`--no-color` disables ANSI colours.
+`--no-color` disables ANSI colours; `--debug` appends full request/response dumps
+(method, URL, headers, body, resolved proxy, redirects, and full connection error chains)
+to `yap-debug.log` in the current working directory (works for both CLI and TUI).
 
 Referring to a request: `list users`, `users/list users`, `users/crud/list users`, or its
 slug (`list-users`) all work. If a name is unique across collections the collection can be
@@ -232,6 +234,7 @@ src/
   workspace.rs      folder-as-collection workspace discovery, targeting, saving
   script.rs         sandboxed boa_engine JS pre-request, post-response, and global scripts
   template.rs       {{variable}} substitution and live validation
+  debug_log.rs      --debug request/response/proxy/error logger
   engine.rs         pure prepare() + blocking send()
   import.rs         Postman v2.0 / v2.1 importer
   history.rs        response log

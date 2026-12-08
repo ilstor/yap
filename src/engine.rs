@@ -11,6 +11,7 @@ use base64::Engine as _;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, Url};
 
+use crate::debug_log::{self, DebugLog};
 use crate::model::{
     Auth, AuthLocation, BodyKind, BodyLang, Environment, Header, RequestDef, ResponseRecord,
 };
@@ -333,26 +334,118 @@ pub fn send(
     prepared: &PreparedRequest,
     request_ref: &str,
 ) -> std::result::Result<Executed, SendError> {
+    send_with_debug(prepared, request_ref, None)
+}
+
+pub fn send_with_debug(
+    prepared: &PreparedRequest,
+    request_ref: &str,
+    debug_log: Option<&DebugLog>,
+) -> std::result::Result<Executed, SendError> {
+    let req_id = debug_log.map(DebugLog::next_id).unwrap_or(0);
+    let default_ua = concat!("yap/", env!("CARGO_PKG_VERSION"));
+
+    let headers = match to_header_map(&prepared.headers) {
+        Ok(map) => map,
+        Err(err) => {
+            if let Some(log) = debug_log {
+                log.log_error(req_id, "headers", &err.to_string());
+            }
+            return Err(SendError::Prepare(err));
+        }
+    };
+
+    let has_explicit_ua = headers.contains_key(reqwest::header::USER_AGENT);
+
+    let redirect_policy = if prepared.follow_redirects {
+        if let Some(log) = debug_log.cloned() {
+            reqwest::redirect::Policy::custom(move |attempt| {
+                let status = attempt.status();
+                let from = attempt
+                    .previous()
+                    .last()
+                    .map(Url::as_str)
+                    .unwrap_or("<unknown>");
+                let to = attempt.url().as_str();
+                if attempt.previous().len() > 10 {
+                    log.log_redirect(req_id, status, from, to, true);
+                    attempt.error("too many redirects")
+                } else {
+                    log.log_redirect(req_id, status, from, to, false);
+                    attempt.follow()
+                }
+            })
+        } else {
+            reqwest::redirect::Policy::limited(10)
+        }
+    } else {
+        reqwest::redirect::Policy::none()
+    };
+
     let mut builder = reqwest::blocking::Client::builder()
-        .user_agent(concat!("yap/", env!("CARGO_PKG_VERSION")))
+        .user_agent(default_ua)
         .cookie_store(true)
         .gzip(true)
         .brotli(true)
-        .redirect(if prepared.follow_redirects {
-            reqwest::redirect::Policy::limited(10)
-        } else {
-            reqwest::redirect::Policy::none()
-        });
+        .redirect(redirect_policy);
     if prepared.timeout_ms > 0 {
         builder = builder.timeout(Duration::from_millis(prepared.timeout_ms));
     }
+
     if let Some(proxy_url) = prepared.proxy.as_deref() {
-        let proxy = reqwest::Proxy::all(proxy_url).map_err(SendError::Client)?;
+        let proxy = match reqwest::Proxy::all(proxy_url) {
+            Ok(p) => p,
+            Err(err) => {
+                if let Some(log) = debug_log {
+                    let proxy_report = debug_log::resolve_proxy_report(
+                        prepared,
+                        None,
+                        &debug_log::current_process_env(),
+                    );
+                    let sent_headers = header_map_pairs(&headers);
+                    log.log_request(
+                        req_id,
+                        prepared,
+                        request_ref,
+                        &proxy_report,
+                        &sent_headers,
+                        (!has_explicit_ua).then_some(default_ua),
+                    );
+                    log.log_reqwest_error(req_id, "proxy_setup", 0, &err);
+                }
+                return Err(SendError::Client(err));
+            }
+        };
         builder = builder.no_proxy().proxy(proxy);
     }
-    let client = builder.build().map_err(SendError::Client)?;
 
-    let headers = to_header_map(&prepared.headers)?;
+    if let Some(log) = debug_log {
+        let proxy_report = debug_log::resolve_proxy_report(
+            prepared,
+            None,
+            &debug_log::current_process_env(),
+        );
+        let sent_headers = header_map_pairs(&headers);
+        log.log_request(
+            req_id,
+            prepared,
+            request_ref,
+            &proxy_report,
+            &sent_headers,
+            (!has_explicit_ua).then_some(default_ua),
+        );
+    }
+
+    let client = match builder.build() {
+        Ok(c) => c,
+        Err(err) => {
+            if let Some(log) = debug_log {
+                log.log_reqwest_error(req_id, "client_build", 0, &err);
+            }
+            return Err(SendError::Client(err));
+        }
+    };
+
     let mut request = client
         .request(prepared.method.clone(), &prepared.url)
         .headers(headers);
@@ -361,8 +454,18 @@ pub fn send(
     }
 
     let started = Instant::now();
-    let response = request.send().map_err(SendError::Request)?;
+    let response = match request.send() {
+        Ok(resp) => resp,
+        Err(err) => {
+            if let Some(log) = debug_log {
+                log.log_reqwest_error(req_id, "send", started.elapsed().as_millis(), &err);
+            }
+            return Err(SendError::Request(err));
+        }
+    };
     let status = response.status();
+    let version = response.version();
+    let remote_addr = response.remote_addr();
     let final_url = response.url().to_string();
     let response_headers: Vec<(String, String)> = response
         .headers()
@@ -380,7 +483,15 @@ pub fn send(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
-    let bytes = response.bytes().map_err(SendError::Request)?;
+    let bytes = match response.bytes() {
+        Ok(b) => b,
+        Err(err) => {
+            if let Some(log) = debug_log {
+                log.log_reqwest_error(req_id, "read_body", started.elapsed().as_millis(), &err);
+            }
+            return Err(SendError::Request(err));
+        }
+    };
     let elapsed_ms = started.elapsed().as_millis();
 
     let bytes: Vec<u8> = bytes.to_vec();
@@ -412,7 +523,23 @@ pub fn send(
         final_url,
     };
 
+    if let Some(log) = debug_log {
+        log.log_response(req_id, &record, &bytes, version, remote_addr);
+    }
+
     Ok(Executed { record, bytes })
+}
+
+fn header_map_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_string(),
+                v.to_str().unwrap_or("<non-utf8>").to_string(),
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -863,5 +990,103 @@ mod tests {
 
     fn server_seen(server: &TestServer) -> Vec<String> {
         server.seen(1)
+    }
+
+    #[test]
+    fn send_with_debug_logs_request_redirect_response_and_proxy() {
+        let server = TestServer::start(|path| {
+            if path == "/start" {
+                "HTTP/1.1 302 Found\r\nLocation: /done\r\nContent-Length: 0\r\n\r\n"
+                    .as_bytes()
+                    .to_vec()
+            } else {
+                OK_JSON.as_bytes().to_vec()
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("yap-eng-dbg-{}", uuid::Uuid::new_v4()));
+        let log_path = dir.join(debug_log::DEFAULT_LOG_FILENAME);
+        let log = DebugLog::open(
+            &log_path,
+            &debug_log::SessionInfo {
+                cwd: Some(dir.clone()),
+                workspace: None,
+                mode: "test".into(),
+            },
+        )
+        .unwrap();
+
+        let mut r = RequestDef::new("dbg", "POST", format!("{}/start", server.base));
+        r.timeout_ms = 5_000;
+        r.headers.push(Header {
+            name: "X-Custom".into(),
+            value: "hello".into(),
+        });
+        r.body = Some(Body {
+            lang: BodyLang::Json,
+            content: r#"{"ping":true}"#.into(),
+        });
+        let prepared = prepare(&r, &env(&[])).unwrap();
+        let out = send_with_debug(&prepared, "demo/dbg", Some(&log)).unwrap();
+        assert_eq!(out.record.status, 200);
+
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(text.contains("[#1] >>> REQUEST"), "{text}");
+        assert!(text.contains("Method:           POST"), "{text}");
+        assert!(text.contains(&format!("{}/start", server.base)), "{text}");
+        assert!(text.contains("x-custom: hello"), "{text}");
+        assert!(text.contains(r#"{"ping":true}"#), "{text}");
+        assert!(text.contains("Proxy:"), "{text}");
+        assert!(text.contains("[#1] ~~~ REDIRECT"), "{text}");
+        assert!(text.contains("302 Found"), "{text}");
+        assert!(text.contains("[#1] <<< RESPONSE"), "{text}");
+        assert!(text.contains("Status:           200 OK"), "{text}");
+        assert!(text.contains("x-trace: abc"), "{text}");
+        assert!(text.contains(r#"{"ok":true}"#), "{text}");
+        assert!(text.contains("Remote-Addr:      127.0.0.1:"), "{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_with_debug_logs_request_and_error_when_connection_fails() {
+        // Bind and immediately drop a loopback port so connecting to it fails deterministically.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let dir = std::env::temp_dir().join(format!("yap-eng-dbg-err-{}", uuid::Uuid::new_v4()));
+        let log_path = dir.join(debug_log::DEFAULT_LOG_FILENAME);
+        let log = DebugLog::open(&log_path, &debug_log::SessionInfo::default()).unwrap();
+
+        let mut r = RequestDef::new("dead", "GET", "http://unreachable.example/test");
+        r.timeout_ms = 2_000;
+        r.headers.push(Header {
+            name: "X-Trace".into(),
+            value: "dbg-err".into(),
+        });
+        let host = dead_addr.ip().to_string();
+        let port = dead_addr.port().to_string();
+        let prepared = prepare(
+            &r,
+            &env(&[("http_proxy_host", &host), ("http_proxy_port", &port)]),
+        )
+        .unwrap();
+
+        let err = send_with_debug(&prepared, "demo/dead", Some(&log));
+        assert!(err.is_err());
+
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(text.contains("[#1] >>> REQUEST"), "{text}");
+        assert!(
+            text.contains(&format!("Proxy:            http://{host}:{port}")),
+            "{text}"
+        );
+        assert!(text.contains("x-trace: dbg-err"), "{text}");
+        assert!(text.contains("[#1] !!! ERROR"), "{text}");
+        assert!(text.contains("Stage:            send"), "{text}");
+        assert!(text.contains("Cause-Chain:"), "{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
