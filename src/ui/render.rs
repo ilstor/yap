@@ -902,12 +902,23 @@ fn render_request_body(
         lines.push(Line::from(""));
         match entry.read_body_file_preview() {
             Some(Ok(content)) => {
-                for line in content.lines().take(200) {
+                const MAX_PREVIEW_LINES: usize = 2_000;
+                let mut iter = content.lines();
+                for line in iter.by_ref().take(MAX_PREVIEW_LINES) {
                     if bf.resolve_variables {
                         lines.push(Line::from(highlight_template_spans(line, env, palette)));
                     } else {
                         lines.push(Line::from(line.to_string()));
                     }
+                }
+                let remaining = iter.count();
+                if remaining > 0 {
+                    lines.push(
+                        Line::from(format!(
+                            "… ({remaining} more lines not shown in preview; full file is sent)"
+                        ))
+                        .style(palette.muted),
+                    );
                 }
             }
             Some(Err(err)) => {
@@ -1064,8 +1075,19 @@ fn render_request_resolved(app: &App, palette: &ThemePalette) -> Vec<Line<'stati
             if let Some(body) = &prepared.body {
                 lines.push(Line::from(""));
                 lines.push(Line::from("--- body ---").style(palette.muted));
-                for line in body.lines().take(200) {
+                const MAX_PREVIEW_LINES: usize = 2_000;
+                let mut iter = body.lines();
+                for line in iter.by_ref().take(MAX_PREVIEW_LINES) {
                     lines.push(Line::from(line.to_string()));
+                }
+                let remaining = iter.count();
+                if remaining > 0 {
+                    lines.push(
+                        Line::from(format!(
+                            "… ({remaining} more lines not shown in preview; full body is sent)"
+                        ))
+                        .style(palette.muted),
+                    );
                 }
             }
             lines
@@ -1326,7 +1348,38 @@ fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
     let w = width.max(1) as usize;
     lines
         .iter()
-        .map(|line| line.width().max(1).div_ceil(w))
+        .map(|line| {
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            if text.is_empty() {
+                return 1;
+            }
+            let mut rows = 1usize;
+            let mut col = 0usize;
+            let mut chars = text.chars().peekable();
+            while let Some(&ch) = chars.peek() {
+                let is_ws = ch.is_whitespace();
+                let mut token_len = 0usize;
+                while let Some(&c) = chars.peek() {
+                    if c.is_whitespace() != is_ws {
+                        break;
+                    }
+                    chars.next();
+                    token_len += 1;
+                }
+                if col > 0 && col + token_len > w {
+                    rows += 1;
+                    col = 0;
+                }
+                if token_len > w {
+                    let extra = (token_len - 1) / w;
+                    rows += extra;
+                    col = token_len - extra * w;
+                } else {
+                    col += token_len;
+                }
+            }
+            rows
+        })
         .sum()
 }
 
