@@ -35,7 +35,7 @@ const AFTER_HELP: &str = "examples:
 #[derive(Parser)]
 #[command(
     name = "yap",
-    version,
+    version = yap::VERSION_LABEL,
     about = "Yet Another Postman: a small HTTP client - save requests, resolve environments, send them.",
     after_help = AFTER_HELP
 )]

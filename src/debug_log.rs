@@ -110,7 +110,7 @@ impl DebugLog {
             "yap debug session started at {}\n",
             now_rfc3339_millis()
         ));
-        out.push_str(&format!("  version:      yap {}\n", env!("CARGO_PKG_VERSION")));
+        out.push_str(&format!("  version:      yap {}\n", crate::VERSION_LABEL));
         out.push_str(&format!("  tls_backend:  {}\n", tls_backend_name()));
         if !session.mode.is_empty() {
             out.push_str(&format!("  mode:         {}\n", session.mode));

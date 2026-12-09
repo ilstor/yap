@@ -21,3 +21,7 @@ pub mod store;
 pub mod template;
 pub mod ui;
 pub mod workspace;
+
+/// Human-readable version label, including the short git commit hash when built
+/// from a git checkout (e.g. `0.1.0 (8c75531)`).
+pub const VERSION_LABEL: &str = env!("YAP_VERSION_LABEL");

@@ -174,7 +174,11 @@ fn draw_top_bar(
     let toggle_w = toggle_text.chars().count() as u16;
 
     let mode_tag = if app.is_workspace() { ".http" } else { "store" };
-    let title_text = format!(" yap ({mode_tag}) · {}", app.source_label());
+    let title_text = format!(
+        " yap {} ({mode_tag}) · {}",
+        crate::VERSION_LABEL,
+        app.source_label()
+    );
 
     let theme_text = format!(" [ Theme: {} ] ", app.theme().name());
     let (env_text, env_style) = match app.env_name() {
@@ -3458,6 +3462,28 @@ mod tests {
             app.edit_mode(),
             EditMode::Body { row, col: 4, .. } if *row == scrolled_top + 2
         ));
+
+        // PageDown moves forward by a full viewport page.
+        let before_pd = hit_after_click.body_editor_scroll;
+        app.handle_key(KeyCode::PageDown, KeyModifiers::NONE);
+        let hit_after_pd = sync_draw(&mut app);
+        assert_eq!(
+            hit_after_pd.body_editor_scroll,
+            before_pd + height - 1,
+            "PageDown should advance viewport by a page"
+        );
+        // PageUp brings it back to the previous page.
+        app.handle_key(KeyCode::PageUp, KeyModifiers::NONE);
+        let hit_after_pu = sync_draw(&mut app);
+        assert_eq!(hit_after_pu.body_editor_scroll, scrolled_top);
+
+        // Top bar displays the version label (including git commit hash when present).
+        let screen = render(&app, 120, 24);
+        assert!(
+            screen.contains(&format!("yap {}", crate::VERSION_LABEL)),
+            "expected version label `{}` in top bar:\n{screen}",
+            crate::VERSION_LABEL
+        );
 
         // Exit edit mode, verify read-only view stays at the same scroll position,
         // and clicking a line in the scrolled read-only Body tab opens the editor
