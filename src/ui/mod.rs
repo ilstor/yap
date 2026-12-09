@@ -153,6 +153,10 @@ fn event_loop(
             hit_map = render::draw(frame, app);
         })?;
         app.sync_scroll_bounds(hit_map.request_max_scroll, hit_map.response_max_scroll);
+        app.sync_body_editor_viewport(
+            hit_map.body_editor_scroll,
+            hit_map.body_editor_inner.height as usize,
+        );
         if app.quit {
             app.flush_dirty_quietly();
             return Ok(());

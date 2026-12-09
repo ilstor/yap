@@ -6,7 +6,7 @@ use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use super::app::{
     AddKind, AddModalHitMap, AddStep, App, EditMode, Entry, EnvModalHitMap, HitMap, KvTarget,
     METHODS, MethodModalHitMap, Pane, RequestTab, ResponseTab, RowKind, TextTarget,
-    ThemeModalHitMap,
+    ThemeModalHitMap, clamp_editor_scroll, line_number_gutter_width,
 };
 use super::theme::{Theme, ThemePalette};
 use crate::fmt;
@@ -608,6 +608,7 @@ fn draw_request(
         lines,
         row,
         col,
+        scroll,
     } = app.edit_mode()
     {
         let badge = match target {
@@ -619,15 +620,16 @@ fn draw_request(
         let [editor_area, hint_area] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
         let editor_height = editor_area.height as usize;
-        let scroll = row.saturating_sub(editor_height.saturating_sub(1)) as u16;
+        let effective_scroll = clamp_editor_scroll(*scroll, *row, lines.len(), editor_height);
+        let num_width = line_number_gutter_width(lines.len()).saturating_sub(3);
         hit.body_editor_inner = editor_area;
-        hit.body_editor_scroll = scroll as usize;
+        hit.body_editor_scroll = effective_scroll;
         let rendered_lines: Vec<Line<'static>> = lines
             .iter()
             .enumerate()
             .map(|(i, text)| {
                 let mut spans = vec![Span::styled(
-                    format!("{:>3} │ ", i + 1),
+                    format!("{:>width$} │ ", i + 1, width = num_width),
                     if i == *row {
                         palette.line_num_active
                     } else {
@@ -643,7 +645,7 @@ fn draw_request(
             })
             .collect();
         frame.render_widget(
-            Paragraph::new(rendered_lines).scroll((scroll, 0)),
+            Paragraph::new(rendered_lines).scroll((effective_scroll as u16, 0)),
             editor_area,
         );
         frame.render_widget(
@@ -3347,5 +3349,137 @@ mod tests {
         assert!(!direct_text.contains("proxy.corp.local"), "{direct_text}");
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn body_editor_cursor_moves_across_viewport_before_scrolling_and_clicks_stay_put() {
+        let dir = std::env::temp_dir().join(format!("yap-ui-body-scroll-{}", uuid::Uuid::new_v4()));
+        let store = crate::store::Store::at(&dir);
+        let mut col = crate::model::Collection::new("demo");
+        let mut r = crate::model::RequestDef::new("long", "POST", "https://api.test/items");
+        let body_text = (0..80)
+            .map(|i| format!("line-{i:02} value"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        r.body = Some(crate::model::Body {
+            lang: BodyLang::Text,
+            content: body_text,
+        });
+        col.requests.push(r);
+        store.save_collection(&col).unwrap();
+
+        let mut app = App::load(&store, None).unwrap();
+        app.enter_dir("demo");
+
+        // Helper matching the real event loop: draw and sync viewport bounds.
+        let sync_draw = |app: &mut App| -> HitMap {
+            let (_, hit) = render_with_hit(app, 110, 24);
+            app.sync_scroll_bounds(hit.request_max_scroll, hit.response_max_scroll);
+            app.sync_body_editor_viewport(
+                hit.body_editor_scroll,
+                hit.body_editor_inner.height as usize,
+            );
+            hit
+        };
+
+        // Open body editor (`b`): cursor starts at the last line (79), scrolled to bottom.
+        app.handle_key(KeyCode::Char('b'), KeyModifiers::NONE);
+        let hit = sync_draw(&mut app);
+        let height = hit.body_editor_inner.height as usize;
+        assert!(height >= 4, "expected multi-line editor viewport, got {height}");
+        let bottom_scroll = 80 - height;
+        assert_eq!(hit.body_editor_scroll, bottom_scroll);
+        assert!(matches!(app.edit_mode(), EditMode::Body { row: 79, .. }));
+
+        // Moving Up moves the cursor from bottom to top of the visible page
+        // WITHOUT scrolling the viewport until it reaches the top line.
+        for step in 1..height {
+            app.handle_key(KeyCode::Up, KeyModifiers::NONE);
+            let hit = sync_draw(&mut app);
+            let expected_row = 79 - step;
+            assert!(
+                matches!(app.edit_mode(), EditMode::Body { row, .. } if *row == expected_row),
+                "step {step}: expected row {expected_row}"
+            );
+            assert_eq!(
+                hit.body_editor_scroll, bottom_scroll,
+                "step {step}: viewport should not scroll while cursor is still inside it"
+            );
+        }
+
+        // Cursor is now at the top visible line (`bottom_scroll`).
+        // One more Up press scrolls the viewport up by 1 line.
+        app.handle_key(KeyCode::Up, KeyModifiers::NONE);
+        let hit = sync_draw(&mut app);
+        assert_eq!(hit.body_editor_scroll, bottom_scroll - 1);
+        assert!(matches!(
+            app.edit_mode(),
+            EditMode::Body { row, .. } if *row == bottom_scroll - 1
+        ));
+
+        // Moving Down moves cursor down across the page without scrolling until the bottom edge.
+        let scroll_after_up = hit.body_editor_scroll;
+        for step in 1..height {
+            app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+            let hit = sync_draw(&mut app);
+            assert_eq!(
+                hit.body_editor_scroll, scroll_after_up,
+                "down step {step}: viewport should stay put until bottom edge"
+            );
+        }
+        // One more Down press at bottom edge scrolls down by 1.
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        let hit = sync_draw(&mut app);
+        assert_eq!(hit.body_editor_scroll, scroll_after_up + 1);
+
+        // Clicking a line near the top of a scrolled viewport places the cursor
+        // there WITHOUT scrolling the viewport!
+        // First scroll up a couple pages using PageUp.
+        app.handle_key(KeyCode::PageUp, KeyModifiers::NONE);
+        app.handle_key(KeyCode::PageUp, KeyModifiers::NONE);
+        let hit = sync_draw(&mut app);
+        let scrolled_top = hit.body_editor_scroll;
+        assert!(scrolled_top > 5, "expected to still be scrolled down: {scrolled_top}");
+
+        // Click on visual row 2, column 4 inside the editor.
+        app.handle_mouse(
+            mouse_click(
+                hit.body_editor_inner.x + 6 + 4,
+                hit.body_editor_inner.y + 2,
+            ),
+            &hit,
+        );
+        let hit_after_click = sync_draw(&mut app);
+        assert_eq!(
+            hit_after_click.body_editor_scroll, scrolled_top,
+            "clicking inside scrolled body editor must not scroll the page"
+        );
+        assert!(matches!(
+            app.edit_mode(),
+            EditMode::Body { row, col: 4, .. } if *row == scrolled_top + 2
+        ));
+
+        // Exit edit mode, verify read-only view stays at the same scroll position,
+        // and clicking a line in the scrolled read-only Body tab opens the editor
+        // at that clicked line without jumping to the bottom of the file.
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        let hit_ro = sync_draw(&mut app);
+        assert_eq!(hit_ro.request_scroll_offset, scrolled_top);
+
+        app.handle_mouse(
+            mouse_click(hit_ro.request_inner.x + 3, hit_ro.request_inner.y + 1),
+            &hit_ro,
+        );
+        let hit_reopened = sync_draw(&mut app);
+        assert_eq!(
+            hit_reopened.body_editor_scroll, scrolled_top,
+            "entering edit mode via click must keep current scroll position"
+        );
+        assert!(matches!(
+            app.edit_mode(),
+            EditMode::Body { row, col: 3, .. } if *row == scrolled_top + 1
+        ));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

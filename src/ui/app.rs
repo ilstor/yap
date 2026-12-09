@@ -142,7 +142,35 @@ pub enum EditMode {
         lines: Vec<String>,
         row: usize,
         col: usize,
+        scroll: usize,
     },
+}
+
+/// Compute the vertical scroll offset for the multi-line editor so `row` stays
+/// visible with minimal movement: only scrolling up when the cursor moves above
+/// the top of the viewport, or down when it moves past the bottom.
+pub(crate) fn clamp_editor_scroll(
+    scroll: usize,
+    row: usize,
+    total_lines: usize,
+    viewport_height: usize,
+) -> usize {
+    let h = viewport_height.max(1);
+    let max_scroll = total_lines.saturating_sub(h);
+    let mut s = scroll.min(max_scroll);
+    if row < s {
+        s = row;
+    } else if row >= s + h {
+        s = row + 1 - h;
+    }
+    s.min(max_scroll)
+}
+
+/// Width in terminal columns of the line-number gutter (`"123 │ "`), staying
+/// 6 columns for up to 999 lines and growing smoothly for larger files.
+pub(crate) fn line_number_gutter_width(line_count: usize) -> usize {
+    let digits = line_count.max(1).ilog10() as usize + 1;
+    digits.max(3) + 3
 }
 
 /// Everything the background worker needs to run global/pre scripts, prepare,
@@ -436,6 +464,7 @@ pub struct App {
     dirty: HashSet<usize>,
     last_edit_at: Option<Instant>,
     edit: EditMode,
+    body_editor_height: usize,
     editor_requested: bool,
     mouse_capture: bool,
 
@@ -636,6 +665,7 @@ impl App {
             dirty: HashSet::new(),
             last_edit_at: None,
             edit: EditMode::None,
+            body_editor_height: 0,
             editor_requested: false,
             mouse_capture: true,
             response: None,
@@ -2069,6 +2099,21 @@ impl App {
         self.response_scroll = self.response_scroll.min(response_max);
     }
 
+    /// Record the last rendered body-editor viewport scroll and height so
+    /// keyboard navigation keeps the viewport stable until the cursor hits the
+    /// top or bottom edge.
+    pub fn sync_body_editor_viewport(&mut self, scroll: usize, height: usize) {
+        if height > 0 {
+            self.body_editor_height = height;
+            if let EditMode::Body {
+                scroll: ed_scroll, ..
+            } = &mut self.edit
+            {
+                *ed_scroll = scroll;
+            }
+        }
+    }
+
     fn scroll_focused(&mut self, delta: isize) {
         let delta = delta.clamp(i16::MIN as isize, i16::MAX as isize) as i16;
         match self.focus {
@@ -2315,9 +2360,19 @@ impl App {
     }
 
     fn start_text_edit(&mut self, target: TextTarget) {
+        self.start_text_edit_at(target, None);
+    }
+
+    fn start_text_edit_at(
+        &mut self,
+        target: TextTarget,
+        click: Option<(usize, usize, usize, usize)>,
+    ) {
         let Some(entry) = self.selected_entry() else {
             return;
         };
+        let is_external_body_file =
+            target == TextTarget::Body && entry.request.body.is_none() && entry.body_file.is_some();
         let initial = match target {
             TextTarget::Body => Self::initial_body_text(entry),
             TextTarget::Pre => {
@@ -2367,8 +2422,41 @@ impl App {
                 .map(str::to_string)
                 .collect()
         };
-        let row = lines.len().saturating_sub(1);
-        let col = lines[row].chars().count();
+        let (row, col, scroll) = match click {
+            Some((clicked_row, clicked_col, initial_scroll, viewport_height)) => {
+                // External `< ./file` preview renders a 2-line header above the file contents.
+                let header_offset = if is_external_body_file { 2 } else { 0 };
+                let target_row = clicked_row
+                    .saturating_sub(header_offset)
+                    .min(lines.len().saturating_sub(1));
+                let target_col = clicked_col.min(lines[target_row].chars().count());
+                let height = viewport_height.max(self.body_editor_height);
+                if viewport_height > 0 {
+                    self.body_editor_height = viewport_height;
+                }
+                let scroll = if height > 0 {
+                    clamp_editor_scroll(
+                        initial_scroll.saturating_sub(header_offset),
+                        target_row,
+                        lines.len(),
+                        height,
+                    )
+                } else {
+                    initial_scroll.saturating_sub(header_offset)
+                };
+                (target_row, target_col, scroll)
+            }
+            None => {
+                let row = lines.len().saturating_sub(1);
+                let col = lines[row].chars().count();
+                let scroll = if self.body_editor_height > 0 {
+                    clamp_editor_scroll(0, row, lines.len(), self.body_editor_height)
+                } else {
+                    0
+                };
+                (row, col, scroll)
+            }
+        };
         let tab = match target {
             TextTarget::Body => RequestTab::Body,
             TextTarget::Pre => RequestTab::Pre,
@@ -2383,6 +2471,7 @@ impl App {
             lines,
             row,
             col,
+            scroll,
         };
         self.message = None;
     }
@@ -3244,6 +3333,7 @@ impl App {
                     lines,
                     row: ed_row,
                     col: ed_col,
+                    scroll: ed_scroll,
                     ..
                 } => {
                     if rect_contains(hit.request_area, col, row) {
@@ -3251,11 +3341,15 @@ impl App {
                             let target_row = (hit.body_editor_scroll
                                 + (row - hit.body_editor_inner.y) as usize)
                                 .min(lines.len() - 1);
-                            // Line-number gutter is `"123 │ "` (6 columns wide).
-                            let text_x = hit.body_editor_inner.x.saturating_add(6);
+                            let gutter = line_number_gutter_width(lines.len()) as u16;
+                            let text_x = hit.body_editor_inner.x.saturating_add(gutter);
                             let target_col = col.saturating_sub(text_x) as usize;
                             *ed_row = target_row;
                             *ed_col = target_col.min(lines[target_row].chars().count());
+                            *ed_scroll = hit.body_editor_scroll;
+                            if hit.body_editor_inner.height > 0 {
+                                self.body_editor_height = hit.body_editor_inner.height as usize;
+                            }
                         }
                         true
                     } else {
@@ -3268,7 +3362,14 @@ impl App {
                 return;
             }
             let mode = std::mem::replace(&mut self.edit, EditMode::None);
-            if let EditMode::Body { target, lines, .. } = mode {
+            if let EditMode::Body {
+                target,
+                lines,
+                scroll,
+                ..
+            } = mode
+            {
+                self.request_scroll = scroll.min(u16::MAX as usize) as u16;
                 self.commit_text_edit(target, lines.join("\n"), "body updated");
             }
         }
@@ -3381,7 +3482,18 @@ impl App {
                             .selected_entry()
                             .is_some_and(|e| e.request.body.is_none() && e.body_file.is_none());
                         if was_focused || (is_empty_body && clicked_row == 0) {
-                            self.start_body_edit();
+                            let clicked_col = col.saturating_sub(hit.request_inner.x) as usize;
+                            let editor_h =
+                                hit.request_inner.height.saturating_sub(1).max(1) as usize;
+                            self.start_text_edit_at(
+                                TextTarget::Body,
+                                Some((
+                                    clicked_row,
+                                    clicked_col,
+                                    hit.request_scroll_offset,
+                                    editor_h,
+                                )),
+                            );
                         }
                     }
                     RequestTab::Pre => {
@@ -3389,7 +3501,18 @@ impl App {
                             .selected_entry()
                             .is_some_and(|e| e.pre_scripts.is_empty());
                         if was_focused || (is_empty && clicked_row == 0) {
-                            self.start_text_edit(TextTarget::Pre);
+                            let clicked_col = col.saturating_sub(hit.request_inner.x) as usize;
+                            let editor_h =
+                                hit.request_inner.height.saturating_sub(1).max(1) as usize;
+                            self.start_text_edit_at(
+                                TextTarget::Pre,
+                                Some((
+                                    clicked_row,
+                                    clicked_col,
+                                    hit.request_scroll_offset,
+                                    editor_h,
+                                )),
+                            );
                         }
                     }
                     RequestTab::Post => {
@@ -3397,12 +3520,34 @@ impl App {
                             .selected_entry()
                             .is_some_and(|e| e.post_scripts.is_empty());
                         if was_focused || (is_empty && clicked_row == 0) {
-                            self.start_text_edit(TextTarget::Post);
+                            let clicked_col = col.saturating_sub(hit.request_inner.x) as usize;
+                            let editor_h =
+                                hit.request_inner.height.saturating_sub(1).max(1) as usize;
+                            self.start_text_edit_at(
+                                TextTarget::Post,
+                                Some((
+                                    clicked_row,
+                                    clicked_col,
+                                    hit.request_scroll_offset,
+                                    editor_h,
+                                )),
+                            );
                         }
                     }
                     RequestTab::Global => {
                         if was_focused || clicked_row == 0 {
-                            self.start_text_edit(TextTarget::Global);
+                            let clicked_col = col.saturating_sub(hit.request_inner.x) as usize;
+                            let editor_h =
+                                hit.request_inner.height.saturating_sub(1).max(1) as usize;
+                            self.start_text_edit_at(
+                                TextTarget::Global,
+                                Some((
+                                    clicked_row,
+                                    clicked_col,
+                                    hit.request_scroll_offset,
+                                    editor_h,
+                                )),
+                            );
                         }
                     }
                     RequestTab::Resolved => {}
@@ -3433,13 +3578,27 @@ impl App {
                 lines,
                 row: ed_row,
                 col: ed_col,
+                scroll: ed_scroll,
                 ..
             } = &mut self.edit
         {
             if !lines.is_empty() {
-                let next = (*ed_row as isize + dir).clamp(0, (lines.len() - 1) as isize) as usize;
-                *ed_row = next;
+                let height = (hit.body_editor_inner.height as usize)
+                    .max(self.body_editor_height)
+                    .max(1);
+                if hit.body_editor_inner.height > 0 {
+                    self.body_editor_height = hit.body_editor_inner.height as usize;
+                }
+                let max_scroll = lines.len().saturating_sub(height);
+                let cur_scroll = hit.body_editor_scroll.min(max_scroll);
+                let next_scroll =
+                    (cur_scroll as isize + dir * 3).clamp(0, max_scroll as isize) as usize;
+                let scroll_delta = next_scroll as isize - cur_scroll as isize;
+                let row_delta = if scroll_delta != 0 { scroll_delta } else { dir };
+                *ed_row = (*ed_row as isize + row_delta).clamp(0, (lines.len() - 1) as isize)
+                    as usize;
                 *ed_col = (*ed_col).min(lines[*ed_row].chars().count());
+                *ed_scroll = clamp_editor_scroll(next_scroll, *ed_row, lines.len(), height);
             }
             return;
         }
@@ -3504,7 +3663,13 @@ impl App {
                 }
                 true
             }
-            EditMode::Body { target, lines, .. } => {
+            EditMode::Body {
+                target,
+                lines,
+                scroll,
+                ..
+            } => {
+                self.request_scroll = scroll.min(u16::MAX as usize) as u16;
                 self.commit_text_edit(target, lines.join("\n"), "body updated");
                 true
             }
@@ -3597,12 +3762,14 @@ impl App {
                 lines,
                 row,
                 col,
+                scroll,
             } => {
                 let target = *target;
                 if matches!(code, KeyCode::Char('s' | 'S'))
                     && modifiers.contains(KeyModifiers::CONTROL)
                 {
                     let content = lines.join("\n");
+                    self.request_scroll = (*scroll).min(u16::MAX as usize) as u16;
                     self.commit_text_edit(target, content, "body updated");
                     if target != TextTarget::Global {
                         self.save_selected();
@@ -3616,6 +3783,7 @@ impl App {
                 match code {
                     KeyCode::Esc => {
                         let content = lines.join("\n");
+                        self.request_scroll = (*scroll).min(u16::MAX as usize) as u16;
                         self.commit_text_edit(target, content, "body updated");
                         return;
                     }
@@ -3676,10 +3844,23 @@ impl App {
                             *col = (*col).min(lines[*row].chars().count());
                         }
                     }
+                    KeyCode::PageUp => {
+                        let step = self.body_editor_height.saturating_sub(1).max(1);
+                        *row = row.saturating_sub(step);
+                        *col = (*col).min(lines[*row].chars().count());
+                        *scroll = scroll.saturating_sub(step);
+                    }
+                    KeyCode::PageDown => {
+                        let step = self.body_editor_height.saturating_sub(1).max(1);
+                        *row = (*row + step).min(lines.len().saturating_sub(1));
+                        *col = (*col).min(lines[*row].chars().count());
+                        *scroll = scroll.saturating_add(step);
+                    }
                     KeyCode::Home => *col = 0,
                     KeyCode::End => *col = lines[*row].chars().count(),
                     KeyCode::Tab | KeyCode::BackTab => {
                         let content = lines.join("\n");
+                        self.request_scroll = (*scroll).min(u16::MAX as usize) as u16;
                         self.commit_text_edit(target, content, "body updated");
                         if code == KeyCode::Tab {
                             self.next_focus();
@@ -3693,6 +3874,10 @@ impl App {
                         *col += 1;
                     }
                     _ => {}
+                }
+                if self.body_editor_height > 0 {
+                    *scroll =
+                        clamp_editor_scroll(*scroll, *row, lines.len(), self.body_editor_height);
                 }
                 self.edit = mode;
             }
