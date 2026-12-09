@@ -721,6 +721,7 @@ impl HttpEnv {
 pub struct EnvSet {
     pub environments: Vec<HttpEnv>,
     pub warnings: Vec<String>,
+    shared: Vec<EnvEntry>,
 }
 
 impl EnvSet {
@@ -735,8 +736,19 @@ impl EnvSet {
     fn merge_layer(&mut self, layer: ParsedEnvFile) {
         self.warnings.extend(layer.warnings);
 
-        // Apply $shared to any environments already known in self, and record
-        // shared entries for environments introduced by this layer.
+        // Accumulate $shared entries across layers (public -> private, parent ->
+        // child) so environments introduced in later layers still inherit them.
+        for entry in &layer.shared {
+            match self.shared.iter_mut().find(|e| e.key == entry.key) {
+                Some(slot) => {
+                    slot.value = entry.value.clone();
+                    slot.secret = entry.secret;
+                }
+                None => self.shared.push(entry.clone()),
+            }
+        }
+
+        // Apply newly introduced $shared entries to environments already known.
         for env in &mut self.environments {
             for entry in &layer.shared {
                 env.set(entry.key.clone(), entry.value.clone(), entry.secret);
@@ -759,7 +771,7 @@ impl EnvSet {
                         name: incoming.name,
                         entries: Vec::new(),
                     };
-                    for entry in &layer.shared {
+                    for entry in &self.shared {
                         created.set(entry.key.clone(), entry.value.clone(), entry.secret);
                     }
                     for entry in incoming.entries {
@@ -1432,8 +1444,10 @@ GET https://api.test/quick
         assert_eq!(dev.get("token").unwrap().value, "real-dev-secret");
         assert!(dev.get("token").unwrap().secret);
 
-        // Private-only environment also exists.
+        // Private-only environment also exists and inherits $shared from public.
         let local = set.get("local").unwrap();
+        assert_eq!(local.get("api_version").unwrap().value, "v2");
+        assert_eq!(local.get("timeout").unwrap().value, "30");
         assert_eq!(local.get("host").unwrap().value, "http://localhost:8080");
         assert!(local.get("token").unwrap().secret);
     }

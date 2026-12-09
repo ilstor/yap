@@ -1909,21 +1909,34 @@ impl App {
                         .unwrap_or_default(),
                     None => HttpEnv::default(),
                 };
-                let mut merged = base.to_environment();
-                // 1. Share top-level `@var`s from all other `.http` files in the workspace.
+                let base_env = base.to_environment();
+                let mut merged = base_env.clone();
+                // 1. Share top-level `@var`s from all other `.http` files in the workspace
+                //    as defaults without clobbering active environment values.
                 for col in &ws.collections {
                     for file in &col.files {
                         if &file.path == current_path {
                             continue;
                         }
                         for (k, v) in &file.parsed.variables {
-                            merged.set(k, v);
+                            if base_env.get(k).is_none() {
+                                let resolved = crate::template::render(v, &merged)
+                                    .unwrap_or_else(|_| v.clone());
+                                merged.set(k, &resolved);
+                            }
                         }
                     }
                 }
-                // 2. Current file's `@var`s always win on collision.
+                // 2. Current file's `@var`s win over other files' `@var`s while
+                //    active environment values keep precedence (matching CLI
+                //    `HttpEnv::to_environment_with_file_vars`), and `@var` values
+                //    can reference `{{env_var}}` placeholders.
                 for (k, v) in ws.file_variables(idx) {
-                    merged.set(&k, &v);
+                    if base_env.get(&k).is_none() {
+                        let resolved = crate::template::render(&v, &merged)
+                            .unwrap_or_else(|_| v.clone());
+                        merged.set(&k, &resolved);
+                    }
                 }
                 merged
             }
@@ -5019,6 +5032,68 @@ DELETE {{host}}/{{api}}/users/9
         assert_eq!(app.dir_settings().folder.as_deref(), Some("api"));
         app.go_up_dir();
         assert_eq!(app.dir_settings().folder, None);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn workspace_env_keeps_proxy_and_encodes_jetbrains_basic_auth() {
+        let root = std::env::temp_dir().join(format!("yap-app-proxy-auth-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("api")).unwrap();
+        fs::write(
+            root.join("http-client.env.json"),
+            r#"{
+  "$shared": {
+    "http_proxy_host": "proxy.corp.local",
+    "http_proxy_port": 8080
+  }
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("http-client.private.env.json"),
+            r#"{
+  "prod": {
+    "host": "https://api.prod.test",
+    "username": "user",
+    "password": "pass"
+  }
+}"#,
+        )
+        .unwrap();
+        // Sibling file with empty @http_proxy_host should not clobber active env proxy.
+        fs::write(
+            root.join("api/other.http"),
+            "@http_proxy_host = \n### Other\nGET {{host}}/other\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("api/secure.http"),
+            "@base = {{host}}/v1\n### Secure\nGET {{base}}/secret\nAuthorization: Basic {{username}} {{password}}\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(&root).unwrap();
+        let mut app = App::load_workspace(ws, Some("prod")).unwrap();
+        app.enter_dir("api");
+        // Move to `Secure` request (after `Other`).
+        app_handle(&mut app, KeyCode::Down);
+        assert_eq!(app.selected_entry().unwrap().request.name, "Secure");
+
+        let prepared = app.prepared().unwrap().as_ref().unwrap();
+        assert_eq!(prepared.url, "https://api.prod.test/v1/secret");
+        assert_eq!(
+            prepared.proxy.as_deref(),
+            Some("http://proxy.corp.local:8080")
+        );
+        assert!(
+            prepared
+                .headers
+                .iter()
+                .any(|h| h.name == "Authorization" && h.value == "Basic dXNlcjpwYXNz"),
+            "expected encoded Basic header, got: {:?}",
+            prepared.headers
+        );
 
         fs::remove_dir_all(&root).ok();
     }

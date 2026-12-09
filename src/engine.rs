@@ -99,7 +99,12 @@ fn prepare_inner(
     let auth = render_auth(&req.auth, &mut holes, env);
     let auth_query = apply_auth(&auth, &mut headers)?;
 
+    let proxy_host_raw = lookup_env_ci(env, "http_proxy_host").map(|v| holes.render(v, env));
+    let proxy_port_raw = lookup_env_ci(env, "http_proxy_port").map(|v| holes.render(v, env));
+
     holes.finish()?;
+
+    normalize_basic_auth_headers(&mut headers);
 
     let mut url = Url::parse(&url_text).map_err(|source| PrepareError::Url {
         url: url_text,
@@ -139,7 +144,7 @@ fn prepare_inner(
 
     let method = Method::from_bytes(req.method.trim().as_bytes())
         .map_err(|_| PrepareError::InvalidMethod(req.method.clone()))?;
-    let proxy = resolve_proxy(env)?;
+    let proxy = resolve_proxy(proxy_host_raw.as_deref(), proxy_port_raw.as_deref())?;
 
     Ok(PreparedRequest {
         method,
@@ -152,17 +157,74 @@ fn prepare_inner(
     })
 }
 
+/// Look up an environment variable by exact name first, falling back to an
+/// ASCII case-insensitive match.
+fn lookup_env_ci<'a>(env: &'a Environment, key: &str) -> Option<&'a str> {
+    env.get(key).or_else(|| {
+        env.variables
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    })
+}
+
+/// Normalize JetBrains-style Basic auth headers (`Authorization: Basic user pass`
+/// or `Authorization: Basic user:pass`) into standard Base64 (`Basic <b64>`).
+/// Values that are already Base64-encoded (no `:` and no whitespace) are kept
+/// verbatim.
+fn normalize_basic_auth_headers(headers: &mut [Header]) {
+    for header in headers {
+        if !header.name.eq_ignore_ascii_case("authorization")
+            && !header.name.eq_ignore_ascii_case("proxy-authorization")
+        {
+            continue;
+        }
+        if let Some(encoded) = normalize_basic_auth_value(&header.value) {
+            header.value = encoded;
+        }
+    }
+}
+
+fn normalize_basic_auth_value(value: &str) -> Option<String> {
+    let trimmed_start = value.trim_start();
+    let scheme = trimmed_start.get(..5)?;
+    let after_scheme = trimmed_start.get(5..)?;
+    if !scheme.eq_ignore_ascii_case("basic")
+        || !after_scheme.starts_with(|c: char| c.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let rest = after_scheme.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+
+    let colon_idx = rest.find(':');
+    let ws_idx = rest.find(char::is_whitespace);
+
+    // Base64 never contains `:` or whitespace, so either unambiguously marks
+    // plaintext credentials rather than an already-encoded token.
+    let raw_credentials = match (colon_idx, ws_idx) {
+        (Some(c), Some(w)) if c < w => rest.to_string(),
+        (Some(_), None) => rest.to_string(),
+        (_, Some(w)) => {
+            let username = &rest[..w];
+            let password = rest[w..].trim_start();
+            format!("{username}:{password}")
+        }
+        (None, None) => return None,
+    };
+
+    let encoded = base64::engine::general_purpose::STANDARD.encode(raw_credentials);
+    Some(format!("Basic {encoded}"))
+}
+
 /// Build an environment-specific proxy URL from `http_proxy_host` and
 /// `http_proxy_port` when present in `env`.
-fn resolve_proxy(env: &Environment) -> Result<Option<String>> {
-    let host = env
-        .get("http_proxy_host")
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let port_raw = env
-        .get("http_proxy_port")
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+fn resolve_proxy(host_raw: Option<&str>, port_raw: Option<&str>) -> Result<Option<String>> {
+    let host = host_raw.map(str::trim).filter(|s| !s.is_empty());
+    let port_raw = port_raw.map(str::trim).filter(|s| !s.is_empty());
 
     let Some(host) = host else {
         return Ok(None);
@@ -345,7 +407,7 @@ pub fn send_with_debug(
     let req_id = debug_log.map(DebugLog::next_id).unwrap_or(0);
     let default_ua = concat!("yap/", env!("CARGO_PKG_VERSION"));
 
-    let headers = match to_header_map(&prepared.headers) {
+    let mut headers = match to_header_map(&prepared.headers) {
         Ok(map) => map,
         Err(err) => {
             if let Some(log) = debug_log {
@@ -356,6 +418,7 @@ pub fn send_with_debug(
     };
 
     let has_explicit_ua = headers.contains_key(reqwest::header::USER_AGENT);
+    let mut proxy_auth_for_log: Option<String> = None;
 
     let redirect_policy = if prepared.follow_redirects {
         if let Some(log) = debug_log.cloned() {
@@ -393,7 +456,7 @@ pub fn send_with_debug(
     }
 
     if let Some(proxy_url) = prepared.proxy.as_deref() {
-        let proxy = match reqwest::Proxy::all(proxy_url) {
+        let mut proxy = match reqwest::Proxy::all(proxy_url) {
             Ok(p) => p,
             Err(err) => {
                 if let Some(log) = debug_log {
@@ -416,13 +479,17 @@ pub fn send_with_debug(
                 return Err(SendError::Client(err));
             }
         };
+        if let Some(proxy_auth) = headers.remove(reqwest::header::PROXY_AUTHORIZATION) {
+            proxy_auth_for_log = Some(proxy_auth.to_str().unwrap_or("<non-utf8>").to_string());
+            proxy = proxy.custom_http_auth(proxy_auth);
+        }
         builder = builder.no_proxy().proxy(proxy);
     }
 
     if let Some(log) = debug_log {
         let proxy_report = debug_log::resolve_proxy_report(
             prepared,
-            None,
+            proxy_auth_for_log.as_deref(),
             &debug_log::current_process_env(),
         );
         let sent_headers = header_map_pairs(&headers);
@@ -969,27 +1036,200 @@ mod tests {
     }
 
     #[test]
+    fn basic_auth_headers_are_base64_encoded_like_jetbrains() {
+        // Space-separated JetBrains syntax: `Authorization: Basic {{user}} {{pass}}`
+        let mut r = req();
+        r.headers.push(Header {
+            name: "Authorization".into(),
+            value: "Basic {{user}} {{pass}}".into(),
+        });
+        let p = prepare(&r, &env(&[("user", "user"), ("pass", "pass")])).unwrap();
+        assert_eq!(p.headers[0].value, "Basic dXNlcjpwYXNz");
+
+        // Colon-separated plaintext syntax: `Authorization: Basic user:pass`
+        let mut r = req();
+        r.headers.push(Header {
+            name: "Authorization".into(),
+            value: "Basic user:pass".into(),
+        });
+        let p = prepare(&r, &env(&[])).unwrap();
+        assert_eq!(p.headers[0].value, "Basic dXNlcjpwYXNz");
+
+        // Space-separated where password contains a colon.
+        let mut r = req();
+        r.headers.push(Header {
+            name: "Authorization".into(),
+            value: "basic alice p@ss:123".into(),
+        });
+        let p = prepare(&r, &env(&[])).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD.encode("alice:p@ss:123");
+        assert_eq!(p.headers[0].value, format!("Basic {expected}"));
+
+        // Colon-separated where password contains spaces.
+        let mut r = req();
+        r.headers.push(Header {
+            name: "Authorization".into(),
+            value: "Basic alice:my secret pass".into(),
+        });
+        let p = prepare(&r, &env(&[])).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD.encode("alice:my secret pass");
+        assert_eq!(p.headers[0].value, format!("Basic {expected}"));
+
+        // Space-separated with empty password variable.
+        let mut r = req();
+        r.headers.push(Header {
+            name: "Authorization".into(),
+            value: "Basic {{user}} {{pass}}".into(),
+        });
+        let p = prepare(&r, &env(&[("user", "alice"), ("pass", "")])).unwrap();
+        let expected = base64::engine::general_purpose::STANDARD.encode("alice:");
+        assert_eq!(p.headers[0].value, format!("Basic {expected}"));
+
+        // Already Base64-encoded token is preserved untouched.
+        let mut r = req();
+        r.headers.push(Header {
+            name: "Authorization".into(),
+            value: "Basic dXNlcjpwYXNz".into(),
+        });
+        let p = prepare(&r, &env(&[])).unwrap();
+        assert_eq!(p.headers[0].value, "Basic dXNlcjpwYXNz");
+
+        // Bearer tokens (which may contain spaces or colons? never touched).
+        let mut r = req();
+        r.headers.push(Header {
+            name: "Authorization".into(),
+            value: "Bearer tok:123".into(),
+        });
+        let p = prepare(&r, &env(&[])).unwrap();
+        assert_eq!(p.headers[0].value, "Bearer tok:123");
+
+        // Non-ASCII scheme prefixes must not panic on UTF-8 boundary slicing.
+        assert_eq!(normalize_basic_auth_value("αβγδεζ"), None);
+    }
+
+    #[test]
     fn send_routes_requests_through_configured_proxy() {
-        let proxy_server = TestServer::start(|_| OK_JSON.as_bytes().to_vec());
-        let parsed = Url::parse(&proxy_server.base).unwrap();
-        let host = parsed.host_str().unwrap().to_string();
-        let port = parsed.port().unwrap().to_string();
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_bg = std::sync::Arc::clone(&captured);
+
+        std::thread::spawn(move || {
+            let Ok((sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut writer = sock;
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                let read = reader.read_line(&mut line).unwrap_or(0);
+                if read == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                lines.push(line.trim_end().to_string());
+            }
+            *captured_bg.lock().unwrap() = lines;
+            let _ = writer.write_all(OK_JSON.as_bytes());
+            let _ = writer.flush();
+        });
+
+        let host = addr.ip().to_string();
+        let port = addr.port().to_string();
 
         let mut r = RequestDef::new("via-proxy", "GET", "http://proxied.example/hello");
         r.timeout_ms = 5_000;
+        r.headers.push(Header {
+            name: "Authorization".into(),
+            value: "Basic {{u}} {{p}}".into(),
+        });
         let prepared = prepare(
             &r,
-            &env(&[("http_proxy_host", &host), ("http_proxy_port", &port)]),
+            &env(&[
+                ("http_proxy_host", &host),
+                ("http_proxy_port", &port),
+                ("u", "user"),
+                ("p", "pass"),
+            ]),
         )
         .unwrap();
         let out = send(&prepared, "demo/via-proxy").unwrap();
 
         assert_eq!(out.record.status, 200);
-        assert_eq!(server_seen(&proxy_server), vec!["http://proxied.example/hello"]);
+        let lines = captured.lock().unwrap().clone();
+        assert_eq!(
+            lines.first().map(String::as_str),
+            Some("GET http://proxied.example/hello HTTP/1.1")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case("authorization: Basic dXNlcjpwYXNz")),
+            "expected base64 Basic header on wire, got: {lines:?}"
+        );
     }
 
-    fn server_seen(server: &TestServer) -> Vec<String> {
-        server.seen(1)
+    #[test]
+    fn send_tunnels_https_requests_through_configured_proxy() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_bg = std::sync::Arc::clone(&captured);
+
+        std::thread::spawn(move || {
+            let Ok((sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut writer = sock;
+            let mut lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                let read = reader.read_line(&mut line).unwrap_or(0);
+                if read == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                lines.push(line.trim_end().to_string());
+            }
+            *captured_bg.lock().unwrap() = lines;
+            let _ = writer.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+            let _ = writer.flush();
+        });
+
+        let host = addr.ip().to_string();
+        let port = addr.port().to_string();
+
+        let mut r = RequestDef::new("via-https-proxy", "GET", "https://proxied.example/hello");
+        r.timeout_ms = 5_000;
+        r.headers.push(Header {
+            name: "Proxy-Authorization".into(),
+            value: "Basic user pass".into(),
+        });
+        let prepared = prepare(
+            &r,
+            &env(&[("http_proxy_host", &host), ("http_proxy_port", &port)]),
+        )
+        .unwrap();
+        let _ = send(&prepared, "demo/via-https-proxy");
+
+        let lines = captured.lock().unwrap().clone();
+        assert_eq!(
+            lines.first().map(String::as_str),
+            Some("CONNECT proxied.example:443 HTTP/1.1"),
+            "expected HTTPS CONNECT tunnel via proxy, got: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case("proxy-authorization: Basic dXNlcjpwYXNz")),
+            "expected Proxy-Authorization header on CONNECT, got: {lines:?}"
+        );
     }
 
     #[test]
@@ -1062,8 +1302,8 @@ mod tests {
         let mut r = RequestDef::new("dead", "GET", "http://unreachable.example/test");
         r.timeout_ms = 2_000;
         r.headers.push(Header {
-            name: "X-Trace".into(),
-            value: "dbg-err".into(),
+            name: "Proxy-Authorization".into(),
+            value: "Basic user pass".into(),
         });
         let host = dead_addr.ip().to_string();
         let port = dead_addr.port().to_string();
@@ -1082,7 +1322,10 @@ mod tests {
             text.contains(&format!("Proxy:            http://{host}:{port}")),
             "{text}"
         );
-        assert!(text.contains("x-trace: dbg-err"), "{text}");
+        assert!(
+            text.contains("Proxy-Auth:       Basic dXNlcjpwYXNz"),
+            "{text}"
+        );
         assert!(text.contains("[#1] !!! ERROR"), "{text}");
         assert!(text.contains("Stage:            send"), "{text}");
         assert!(text.contains("Cause-Chain:"), "{text}");
