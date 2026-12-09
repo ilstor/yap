@@ -276,7 +276,9 @@ fn event_loop(
 
         if event::poll(TICK)? {
             match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                Event::Key(key)
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
                     app.handle_key(key.code, key.modifiers);
                 }
                 Event::Mouse(mouse) => {

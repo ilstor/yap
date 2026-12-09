@@ -3776,7 +3776,9 @@ impl App {
                     }
                     return;
                 }
-                if has_non_text_modifier(modifiers) {
+                if has_non_text_modifier(modifiers)
+                    && !matches!(code, KeyCode::PageUp | KeyCode::PageDown)
+                {
                     self.edit = mode;
                     return;
                 }
@@ -3845,13 +3847,21 @@ impl App {
                         }
                     }
                     KeyCode::PageUp => {
-                        let step = self.body_editor_height.saturating_sub(1).max(1);
+                        let step = if self.body_editor_height > 0 {
+                            self.body_editor_height.saturating_sub(1).max(1)
+                        } else {
+                            10
+                        };
                         *row = row.saturating_sub(step);
                         *col = (*col).min(lines[*row].chars().count());
                         *scroll = scroll.saturating_sub(step);
                     }
                     KeyCode::PageDown => {
-                        let step = self.body_editor_height.saturating_sub(1).max(1);
+                        let step = if self.body_editor_height > 0 {
+                            self.body_editor_height.saturating_sub(1).max(1)
+                        } else {
+                            10
+                        };
                         *row = (*row + step).min(lines.len().saturating_sub(1));
                         *col = (*col).min(lines[*row].chars().count());
                         *scroll = scroll.saturating_add(step);
