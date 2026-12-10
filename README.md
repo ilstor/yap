@@ -137,6 +137,12 @@ The TUI uses a Postman-style layout with both **keyboard** and **mouse** support
 - Click `[ Theme: … ]` to open the Theme Switcher modal with live preview, or click
   `[ Env: … ]` to open the Environment Switcher modal (click to preview, click again or
   `Enter apply` to apply, `s show/hide secrets`, `Esc close`).
+- **Context-sensitive pointer cursor (OSC 22)**: on supporting terminals (e.g., Kitty,
+  Ghostty, XTerm, Foot, Rio, Konsole, iTerm2), the OS mouse cursor automatically switches
+  to an I-beam (`text`) inside inline/dialog text editors, a hand/selection cursor
+  (`pointer`) over selectable items, tabs, buttons, scrollbars, JSON fold markers, and
+  unfocused panes, and a vertical resize cursor (`ns-resize`) over the Request/Response
+  pane separator (always resetting to default on exit, `M` toggle, `$EDITOR`, or panic).
 
 ## CLI Commands
 
