@@ -351,10 +351,20 @@ pub struct HitMap {
     pub response_area: Rect,
     pub response_max_scroll: u16,
     pub response_tabs: Vec<(Rect, ResponseTab)>,
+    pub response_collapsible: Vec<CollapsibleHit>,
     pub env_modal: Option<EnvModalHitMap>,
     pub theme_modal: Option<ThemeModalHitMap>,
     pub method_modal: Option<MethodModalHitMap>,
     pub add_modal: Option<AddModalHitMap>,
+}
+
+/// A clickable collapse gutter in the response Body pane: `start`/`height`
+/// are wrapped-row offsets into the response content, before scrolling.
+#[derive(Debug, Clone)]
+pub struct CollapsibleHit {
+    pub start: usize,
+    pub height: usize,
+    pub path: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -470,6 +480,7 @@ pub struct App {
 
     response: Option<ResponseRecord>,
     cached_response_body: Option<CachedResponseBody>,
+    collapsed_json: HashSet<Vec<usize>>,
     script_outcome: Option<ScriptOutcome>,
     response_tab: ResponseTab,
     pending: bool,
@@ -485,15 +496,16 @@ pub struct App {
     pub quit: bool,
 }
 
-/// Pre-formatted response body lines computed on the worker thread so the UI
-/// draw loop never parses or re-wraps large JSON payloads at 16 fps.
+/// Collapsible response body computed on the worker thread so the UI draw
+/// loop never parses or re-wraps large JSON payloads at 16 fps.
 #[derive(Debug, Clone)]
 pub(crate) struct CachedResponseBody {
-    pub lines: Vec<ratatui::text::Line<'static>>,
+    pub tree: fmt::JsonTree,
+    pub rows: Vec<fmt::FlatRow>,
     pub omitted: usize,
 }
 
-/// Format a JSON response body off the UI thread using the streaming printer.
+/// Format a JSON response body off the UI thread into a collapsible tree.
 pub(crate) fn format_response_body(record: &ResponseRecord) -> Option<CachedResponseBody> {
     if record.body_kind != crate::model::BodyKind::Text
         || record.body.trim().is_empty()
@@ -502,17 +514,14 @@ pub(crate) fn format_response_body(record: &ResponseRecord) -> Option<CachedResp
         return None;
     }
 
-    let mut buf = Vec::new();
-    match fmt::pretty_json_streamed(record.body.as_bytes(), fmt::BudgetCfg::default(), &mut buf) {
-        fmt::PrettyResult::Ok { omitted } => {
-            let text = String::from_utf8(buf).ok()?;
-            let lines = text
-                .lines()
-                .map(|line| ratatui::text::Line::from(line.to_string()))
-                .collect();
-            Some(CachedResponseBody { lines, omitted })
+    match fmt::json_tree(record.body.as_bytes(), fmt::BudgetCfg::default()) {
+        Ok(tree) => {
+            let omitted = tree.omitted;
+            let rows = fmt::flatten_json(&tree, &HashSet::new());
+            Some(CachedResponseBody { tree, rows, omitted })
         }
-        fmt::PrettyResult::Err { .. } => None,
+        // Invalid or truncated JSON: render falls back to the raw body.
+        Err(_) => None,
     }
 }
 
@@ -670,6 +679,7 @@ impl App {
             mouse_capture: true,
             response: None,
             cached_response_body: None,
+            collapsed_json: HashSet::new(),
             script_outcome: None,
             response_tab: ResponseTab::Body,
             pending: false,
@@ -2876,6 +2886,7 @@ impl App {
             ));
         }
         self.cached_response_body = cached;
+        self.collapsed_json.clear();
         self.response = Some(record);
         self.response_scroll = 0;
         self.focus = Pane::Response;
@@ -2927,8 +2938,32 @@ impl App {
         self.response.as_ref()
     }
 
-    pub fn cached_response_body(&self) -> Option<&[ratatui::text::Line<'static>]> {
-        self.cached_response_body.as_ref().map(|c| c.lines.as_slice())
+    pub fn response_tree(&self) -> Option<&fmt::JsonTree> {
+        self.cached_response_body.as_ref().map(|c| &c.tree)
+    }
+
+    pub fn response_rows(&self) -> Option<&[fmt::FlatRow]> {
+        self.cached_response_body.as_ref().map(|c| c.rows.as_slice())
+    }
+
+    /// Paths of JSON containers currently folded in the response Body pane.
+    pub fn collapsed_json(&self) -> &HashSet<Vec<usize>> {
+        &self.collapsed_json
+    }
+
+    /// Flip the folded state of the JSON container at `path` (child indices
+    /// from the response root); called when its gutter marker is clicked.
+    pub fn toggle_json_collapse(&mut self, path: &[usize]) {
+        let key = path.to_vec();
+        if self.collapsed_json.contains(&key) {
+            self.collapsed_json.remove(&key);
+        } else {
+            self.collapsed_json.insert(key);
+        }
+        // Re-flatten once here so the 16 fps draw loop never re-walks the tree.
+        if let Some(cached) = &mut self.cached_response_body {
+            cached.rows = fmt::flatten_json(&cached.tree, &self.collapsed_json);
+        }
     }
 
     pub fn message(&self) -> Option<&str> {
@@ -2942,6 +2977,7 @@ impl App {
     pub fn clear_response(&mut self) {
         self.response = None;
         self.cached_response_body = None;
+        self.collapsed_json.clear();
         self.response_scroll = 0;
         self.message = None;
     }
@@ -3567,6 +3603,23 @@ impl App {
                     self.response_tab = tab;
                     self.response_scroll = 0;
                     return;
+                }
+            }
+            // Clicking the ▾/▸ gutter of a collapsible response row folds it.
+            if self.response_tab == ResponseTab::Body {
+                let gutter_x = hit.response_area.x + 1;
+                if col >= gutter_x
+                    && col < gutter_x + 2
+                    && row > hit.response_area.y
+                    && row + 1 < hit.response_area.y + hit.response_area.height
+                {
+                    let scroll = usize::from(self.response_scroll.min(hit.response_max_scroll));
+                    let content_row = scroll + (row - hit.response_area.y - 1) as usize;
+                    if let Some(entry) = hit.response_collapsible.iter().find(|entry| {
+                        content_row >= entry.start && content_row < entry.start + entry.height.max(1)
+                    }) {
+                        self.toggle_json_collapse(&entry.path);
+                    }
                 }
             }
         }
@@ -4350,7 +4403,7 @@ mod tests {
     use super::*;
     use crate::http_file::{PRIVATE_ENV_FILE, PUBLIC_ENV_FILE};
     use crate::model::Collection;
-    use ratatui::crossterm::event::KeyCode;
+    use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
     fn temp_store() -> (Store, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("yap-ui-{}", uuid::Uuid::new_v4()));
@@ -4674,7 +4727,7 @@ mod tests {
 
         app_handle(&mut app, KeyCode::Char('c'));
         assert!(app.response().is_none());
-        assert!(app.cached_response_body().is_none());
+        assert!(app.response_tree().is_none());
     }
 
     #[test]
@@ -4715,12 +4768,19 @@ mod tests {
         app.start_request();
         app.finish_request_with_script(record, outcome);
 
-        let cached = app
-            .cached_response_body()
-            .expect("JSON body should be cached");
-        let joined: String = cached
+        let tree = app
+            .response_tree()
+            .expect("JSON body should produce a collapsible tree");
+        let rows = fmt::flatten_json(tree, &HashSet::new());
+        let joined: String = rows
             .iter()
-            .map(|l| l.to_string())
+            .map(|r| {
+                r.segs
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
             .collect::<Vec<_>>()
             .join("\n");
         assert!(joined.contains("more items"));
@@ -4729,6 +4789,101 @@ mod tests {
         let msg = app.message().expect("note should be set");
         assert!(msg.contains("collapsed"), "{msg}");
         assert!(msg.contains("tests: 1/1 passed"), "{msg}");
+    }
+    #[test]
+    fn clicking_the_gutter_folds_and_unfolds_a_json_section() {
+        let (mut app, _dir) = app_with(collections(), vec![]);
+        let record = ResponseRecord {
+            timestamp: "2024-01-01T00:00:00Z".into(),
+            request_ref: "demo/list users".into(),
+            method: "GET".into(),
+            url: "https://api.test/users".into(),
+            status: 200,
+            status_text: "OK".into(),
+            elapsed_ms: 3,
+            size_bytes: 30,
+            headers: vec![("content-type".into(), "application/json".into())],
+            content_type: Some("application/json".into()),
+            body_kind: crate::model::BodyKind::Text,
+            body: r#"{"meta":{"page":1},"items":[1,2,3]}"#.into(),
+            final_url: "https://api.test/users".into(),
+        };
+        app.start_request();
+        app.finish_request(record);
+
+        let tree = app.response_tree().expect("JSON body should be cached");
+        // Content rows: 0 "{", 1 "meta": {, 2 "page": 1, 3 "},", 4 "items": [ …
+        let rows = fmt::flatten_json(tree, &HashSet::new());
+        assert_eq!(rows.len(), 10);
+
+        // Simulate the frame's hit map: the "items" header sits at content row 4.
+        let area = Rect { x: 0, y: 0, width: 40, height: 12 };
+        let mut hit = HitMap {
+            response_area: area,
+            ..Default::default()
+        };
+        hit.response_collapsible.push(CollapsibleHit {
+            start: 4,
+            height: 1,
+            path: vec![1],
+        });
+
+        let click = |row: u16| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1, // the gutter column (area.x + 1)
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        // Content row = scroll(0) + (5 - border 1) = 4 → the "items" header.
+        app.handle_mouse(click(5), &hit);
+        assert!(app.collapsed_json().contains(&vec![1usize]));
+        let folded = fmt::flatten_json(app.response_tree().unwrap(), app.collapsed_json());
+        assert_eq!(folded.len(), 6);
+
+        // Clicking the gutter again unfolds it.
+        app.handle_mouse(click(5), &hit);
+        assert!(app.collapsed_json().is_empty());
+    }
+
+    #[test]
+    fn gutter_clicks_outside_the_marker_column_do_not_fold() {
+        let (mut app, _dir) = app_with(collections(), vec![]);
+        let record = ResponseRecord {
+            timestamp: "2024-01-01T00:00:00Z".into(),
+            request_ref: "demo/list users".into(),
+            method: "GET".into(),
+            url: "https://api.test/users".into(),
+            status: 200,
+            status_text: "OK".into(),
+            elapsed_ms: 3,
+            size_bytes: 30,
+            headers: vec![("content-type".into(), "application/json".into())],
+            content_type: Some("application/json".into()),
+            body_kind: crate::model::BodyKind::Text,
+            body: r#"{"items":[1,2,3]}"#.into(),
+            final_url: "https://api.test/users".into(),
+        };
+        app.start_request();
+        app.finish_request(record);
+
+        let area = Rect { x: 0, y: 0, width: 40, height: 12 };
+        let mut hit = HitMap {
+            response_area: area,
+            ..Default::default()
+        };
+        hit.response_collapsible.push(CollapsibleHit {
+            start: 1,
+            height: 1,
+            path: vec![0],
+        });
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 10, // past the 2-column gutter
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(click, &hit);
+        assert!(app.collapsed_json().is_empty());
     }
 
     #[test]

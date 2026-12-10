@@ -5,6 +5,7 @@
 //! added on top by `output` for the CLI and by the widgets in `ui`; neither
 //! invents its own wording.
 
+use std::collections::HashSet;
 use std::fmt as stdfmt;
 use std::io::{self, Write};
 
@@ -539,6 +540,423 @@ pub fn pretty_json_streamed(body: &[u8], cfg: BudgetCfg, w: &mut impl Write) -> 
     }
 }
 
+// ---- collapsible JSON tree (interactive TUI view) ------------------------
+//
+// The streaming printer above throws structure away as it writes text; the
+// TUI's click-to-collapse Body pane needs the structure kept. The builder
+// below mirrors `pretty_json_streamed` exactly — same element budgets, same
+// key order, same number routing — but returns a tree the UI can fold.
+
+/// What a JSON value is. Containers own `children`; scalars own `scalar`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeKind {
+    Object,
+    Array,
+    String,
+    Number,
+    Bool,
+    Null,
+}
+
+/// One JSON value of a parsed response body.
+#[derive(Debug, Clone)]
+pub struct JsonNode {
+    /// Map key this value is stored under; `None` for the root and array elements.
+    pub key: Option<String>,
+    pub kind: NodeKind,
+    /// Rendered scalar text: JSON-escaped string, number, `true`/`false`/`null`.
+    pub scalar: String,
+    /// Child values in document order (Object/Array only).
+    pub children: Vec<JsonNode>,
+    /// Array elements dropped by the element budget; rendered as an inline note.
+    pub hidden: usize,
+}
+
+/// A parsed JSON body ready for the collapsible TUI view. The element
+/// budgets of [`BudgetCfg`] apply while building, so a huge array keeps its
+/// first `per_array` elements and a truthful `hidden` count.
+#[derive(Debug, Clone)]
+pub struct JsonTree {
+    pub root: JsonNode,
+    /// Total dropped elements across the document — both per-array and global
+    /// budget drops — matching `pretty_json_streamed`'s `omitted`.
+    pub omitted: usize,
+    /// Elements dropped because the *global* budget ran out; rendered as a
+    /// single footer note, mirroring `pretty_json_streamed`.
+    pub omitted_global: usize,
+}
+
+struct TreeState {
+    per_array: usize,
+    global: usize,
+    /// Elements printed so far at any depth, for the global cap.
+    printed: usize,
+    omitted: usize,
+    omitted_global: usize,
+}
+
+struct ValueSeed<'a> {
+    st: &'a mut TreeState,
+}
+
+struct TreeElemSeed<'a>(&'a mut TreeState);
+
+// Bumps the global budget only once `SeqAccess` confirms an element exists,
+// so nested arrays near `cfg.global` match `pretty_json_streamed` exactly.
+impl<'de> DeserializeSeed<'de> for TreeElemSeed<'_> {
+    type Value = JsonNode;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        self.0.printed += 1;
+        deserializer.deserialize_any(ValueVis { st: self.0 })
+    }
+}
+
+struct ValueVis<'a> {
+    st: &'a mut TreeState,
+}
+
+fn scalar_node(kind: NodeKind, scalar: String) -> JsonNode {
+    JsonNode {
+        key: None,
+        kind,
+        scalar,
+        children: Vec::new(),
+        hidden: 0,
+    }
+}
+
+fn render_scalar(value: &impl serde::Serialize) -> String {
+    // Numbers and strings go through serde_json so the tree matches the
+    // streaming printer byte-for-byte (1.0 stays 1.0, escapes stay escaped).
+    serde_json::to_string(value).expect("serializing to a String is infallible")
+}
+
+impl<'de, 'a> DeserializeSeed<'de> for ValueSeed<'a> {
+    type Value = JsonNode;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(ValueVis { st: self.st })
+    }
+}
+
+impl<'de, 'a> Visitor<'de> for ValueVis<'a> {
+    type Value = JsonNode;
+
+    fn expecting(&self, f: &mut stdfmt::Formatter) -> stdfmt::Result {
+        f.write_str("any valid JSON value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(scalar_node(NodeKind::Bool, if v { "true" } else { "false" }.to_string()))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(scalar_node(NodeKind::Number, render_scalar(&v)))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(scalar_node(NodeKind::Number, render_scalar(&v)))
+    }
+
+    fn visit_i128<E: serde::de::Error>(self, v: i128) -> Result<Self::Value, E> {
+        Ok(scalar_node(NodeKind::Number, render_scalar(&v)))
+    }
+
+    fn visit_u128<E: serde::de::Error>(self, v: u128) -> Result<Self::Value, E> {
+        Ok(scalar_node(NodeKind::Number, render_scalar(&v)))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        match serde_json::Number::from_f64(v) {
+            Some(n) => Ok(scalar_node(NodeKind::Number, render_scalar(&n))),
+            None => Ok(scalar_node(NodeKind::Null, "null".to_string())),
+        }
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(scalar_node(NodeKind::String, render_scalar(&v)))
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(scalar_node(NodeKind::Null, "null".to_string()))
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(scalar_node(NodeKind::Null, "null".to_string()))
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut children = Vec::new();
+        let mut shown = 0usize;
+        let mut hit_per_array = false;
+        let mut hit_global = false;
+
+        loop {
+            if shown >= self.st.per_array {
+                hit_per_array = true;
+                break;
+            }
+            if self.st.printed >= self.st.global {
+                hit_global = true;
+                break;
+            }
+            match seq.next_element_seed(TreeElemSeed(&mut *self.st))? {
+                Some(child) => {
+                    children.push(child);
+                    shown += 1;
+                }
+                None => break,
+            }
+        }
+
+        let mut hidden = 0;
+        if hit_per_array || hit_global {
+            let mut drained = 0usize;
+            while seq.next_element_seed(CountSeed(&mut drained))?.is_some() {}
+            if drained > 0 {
+                self.st.omitted += drained;
+                if hit_per_array {
+                    hidden = drained;
+                } else {
+                    // Global-cap drops stay silent inline and roll into the footer.
+                    self.st.omitted_global += drained;
+                }
+            }
+        }
+
+        Ok(JsonNode {
+            key: None,
+            kind: NodeKind::Array,
+            scalar: String::new(),
+            children,
+            hidden,
+        })
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        // Maps are not budgeted (same as the printer): `next_key` yields the
+        // key before the value, so each child can be labelled as it deserializes.
+        let mut children = Vec::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let mut child = map.next_value_seed(ValueSeed { st: &mut *self.st })?;
+            child.key = Some(key);
+            children.push(child);
+        }
+        Ok(JsonNode {
+            key: None,
+            kind: NodeKind::Object,
+            scalar: String::new(),
+            children,
+            hidden: 0,
+        })
+    }
+}
+
+/// Parse JSON into a collapsible tree, applying the same element budgets as
+/// [`pretty_json_streamed`]; unlike the streaming printer it retains the whole
+/// budgeted tree in memory. Errors carry the parser's message (including the
+/// byte offset) like the printer does.
+pub fn json_tree(body: &[u8], cfg: BudgetCfg) -> Result<JsonTree, String> {
+    if body.trim_ascii().is_empty() {
+        return Err("empty JSON body".to_string());
+    }
+    let mut st = TreeState {
+        per_array: cfg.per_array,
+        global: cfg.global,
+        printed: 0,
+        omitted: 0,
+        omitted_global: 0,
+    };
+    let mut de = serde_json::Deserializer::from_slice(body);
+    let root = de
+        .deserialize_any(ValueVis { st: &mut st })
+        .map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(JsonTree {
+        root,
+        omitted: st.omitted,
+        omitted_global: st.omitted_global,
+    })
+}
+
+/// One rendered segment of a flattened line; `muted` segments get the UI's
+/// dim style (collapse summaries, elision notes).
+#[derive(Debug, Clone)]
+pub struct FlatSeg {
+    pub text: String,
+    pub muted: bool,
+}
+
+/// One rendered line of the collapsible view.
+#[derive(Debug, Clone)]
+pub struct FlatRow {
+    pub segs: Vec<FlatSeg>,
+    /// `Some` when this row opens a collapsible container: the path of child
+    /// indices from the root, and whether the container is currently collapsed.
+    pub toggle: Option<(Vec<usize>, bool)>,
+}
+
+fn key_seg(node: &JsonNode) -> String {
+    match &node.key {
+        Some(key) => {
+            let mut s = serde_json::to_string(key).expect("serializing to a String is infallible");
+            s.push_str(": ");
+            s
+        }
+        None => String::new(),
+    }
+}
+
+fn unit_of(node: &JsonNode, count: usize) -> &'static str {
+    if node.kind == NodeKind::Array {
+        if count == 1 {
+            "item"
+        } else {
+            "items"
+        }
+    } else if count == 1 {
+        "key"
+    } else {
+        "keys"
+    }
+}
+
+/// Flatten a [`JsonTree`] into display lines, honouring the `collapsed`
+/// paths. The expanded shape matches `pretty_json_streamed` (indent, commas,
+/// key order, element caps) apart from the shorter inline hidden note.
+pub fn flatten_json(tree: &JsonTree, collapsed: &HashSet<Vec<usize>>) -> Vec<FlatRow> {
+    let mut out = Vec::new();
+    let mut path = Vec::new();
+    walk_json(&tree.root, &mut path, 0, false, collapsed, &mut out);
+    if tree.omitted_global > 0 {
+        let unit = if tree.omitted_global == 1 {
+            "element"
+        } else {
+            "elements"
+        };
+        out.push(FlatRow {
+            segs: vec![FlatSeg {
+                text: format!(
+                    "… {} more {unit} elided — use `yap run … --out` for the full body",
+                    format_count(tree.omitted_global)
+                ),
+                muted: true,
+            }],
+            toggle: None,
+        });
+    }
+    out
+}
+
+fn walk_json(
+    node: &JsonNode,
+    path: &mut Vec<usize>,
+    depth: usize,
+    comma: bool,
+    collapsed: &HashSet<Vec<usize>>,
+    out: &mut Vec<FlatRow>,
+) {
+    let indent = "  ".repeat(depth);
+    let (open, close) = if node.kind == NodeKind::Array {
+        ("[", "]")
+    } else {
+        ("{", "}")
+    };
+
+    match node.kind {
+        NodeKind::Object | NodeKind::Array if node.children.is_empty() && node.hidden == 0 => {
+            // Empty containers stay inline: `{}` / `[]`, not collapsible.
+            let mut text = format!("{indent}{}{open}{close}", key_seg(node));
+            if comma {
+                text.push(',');
+            }
+            out.push(FlatRow {
+                segs: vec![FlatSeg { text, muted: false }],
+                toggle: None,
+            });
+        }
+        NodeKind::Object | NodeKind::Array => {
+            if collapsed.contains(path.as_slice()) {
+                // One line only: the header carries the folded container's summary.
+                let count = node.children.len() + node.hidden;
+                let mut segs = vec![FlatSeg {
+                    text: format!("{indent}{}{open}", key_seg(node)),
+                    muted: false,
+                }];
+                if count > 0 {
+                    segs.push(FlatSeg {
+                        text: format!(
+                            " {} {} ",
+                            format_count(count),
+                            unit_of(node, count)
+                        ),
+                        muted: true,
+                    });
+                }
+                let mut tail = close.to_string();
+                if comma {
+                    tail.push(',');
+                }
+                segs.push(FlatSeg { text: tail, muted: false });
+                out.push(FlatRow {
+                    segs,
+                    toggle: Some((path.clone(), true)),
+                });
+                return;
+            }
+            out.push(FlatRow {
+                segs: vec![FlatSeg {
+                    text: format!("{indent}{}{open}", key_seg(node)),
+                    muted: false,
+                }],
+                toggle: Some((path.clone(), false)),
+            });
+            let last = node.children.len().saturating_sub(1);
+            for (i, child) in node.children.iter().enumerate() {
+                path.push(i);
+                walk_json(child, path, depth + 1, i < last, collapsed, out);
+                path.pop();
+            }
+            if node.hidden > 0 {
+                out.push(FlatRow {
+                    segs: vec![FlatSeg {
+                        text: format!(
+                            "{indent}  … {} more {}",
+                            format_count(node.hidden),
+                            unit_of(node, node.hidden)
+                        ),
+                        muted: true,
+                    }],
+                    toggle: None,
+                });
+            }
+            let mut tail = close.to_string();
+            if comma {
+                tail.push(',');
+            }
+            out.push(FlatRow {
+                segs: vec![FlatSeg { text: format!("{indent}{tail}"), muted: false }],
+                toggle: None,
+            });
+        }
+        _ => {
+            let mut text = format!("{indent}{}{}", key_seg(node), node.scalar);
+            if comma {
+                text.push(',');
+            }
+            out.push(FlatRow {
+                segs: vec![FlatSeg { text, muted: false }],
+                toggle: None,
+            });
+        }
+    }
+}
+
 /// Cut to `max` characters on a character boundary, with an ellipsis.
 pub fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -865,5 +1283,163 @@ mod tests {
         assert!(out.len() < 100 * 1024, "output was {} bytes", out.len());
         assert!(out.contains("\"next\": \"end\""));
         assert!(elapsed.as_secs() < 5, "took {elapsed:?}");
+    }
+
+    fn flatten_text(input: &str, cfg: BudgetCfg, collapsed: &HashSet<Vec<usize>>) -> String {
+        let tree = json_tree(input.as_bytes(), cfg).unwrap();
+        let rows = flatten_json(&tree, collapsed);
+        rows.iter()
+            .map(|r| {
+                r.segs
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn tree_flatten_matches_the_streamed_printer_when_fully_expanded() {
+        let input = concat!(
+            r#"{"z":1,"a":[1,2,{"k":"v"}],"e":{},"ea":[],"s":"x\ty","#,
+            r#""n":[-0.0,1.0,1e2,1e-7],"b":true,"nl":null}"#
+        );
+        let (_res, out) = stream_to_string(input, BudgetCfg::unbounded());
+        assert_eq!(
+            flatten_text(input, BudgetCfg::unbounded(), &HashSet::new()),
+            out
+        );
+    }
+
+    #[test]
+    fn collapsed_container_hides_children_and_keeps_the_comma() {
+        let input = r#"{"a":1,"b":{"x":1,"y":2},"c":3}"#;
+        let collapsed: HashSet<Vec<usize>> = [vec![1]].into_iter().collect();
+        assert_eq!(
+            flatten_text(input, BudgetCfg::unbounded(), &collapsed),
+            "{\n  \"a\": 1,\n  \"b\": { 2 keys },\n  \"c\": 3\n}"
+        );
+    }
+
+    #[test]
+    fn budget_hidden_counts_render_inline_and_survive_collapsing() {
+        let input = format!(
+            r#"{{"warnings":[{}],"next":"tail"}}"#,
+            (0..600)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let expanded = flatten_text(&input, BudgetCfg::default(), &HashSet::new());
+        assert!(expanded.contains("… 100 more items"), "{expanded}");
+        assert!(expanded.contains("\"next\": \"tail\""), "{expanded}");
+
+        let collapsed: HashSet<Vec<usize>> = [vec![0]].into_iter().collect();
+        let text = flatten_text(&input, BudgetCfg::default(), &collapsed);
+        // Collapsing shows the true total (500 kept + 100 budget-dropped) on one line.
+        assert!(text.contains("\"warnings\": [ 600 items ],"), "{text}");
+    }
+
+    #[test]
+    fn global_cap_drops_roll_into_a_single_footer() {
+        let inner = format!(
+            "[{}]",
+            (0..500)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let outer = format!(
+            "[{}]",
+            std::iter::repeat_n(inner.as_str(), 500)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let tree = json_tree(outer.as_bytes(), BudgetCfg::default()).unwrap();
+        assert!(tree.omitted_global > 0);
+        let text = flatten_text(&outer, BudgetCfg::default(), &HashSet::new());
+        assert_eq!(text.matches("more elements elided").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn json_tree_rejects_empty_and_invalid_bodies() {
+        for empty in ["", "   \n\t "] {
+            assert!(json_tree(empty.as_bytes(), BudgetCfg::default()).is_err());
+        }
+        assert!(json_tree(b"{\"a\": [1, 2,", BudgetCfg::default()).is_err());
+        assert!(json_tree(b"xyz", BudgetCfg::default()).is_err());
+        assert!(json_tree(b"{}", BudgetCfg::default()).is_ok());
+        assert!(json_tree(b"[]", BudgetCfg::default()).is_ok());
+        assert!(json_tree(b"42", BudgetCfg::default()).is_ok());
+    }
+
+    #[test]
+    fn nested_collapses_use_independent_paths() {
+        let input = r#"{"outer":{"inner":{"deep":1},"other":2},"tail":3}"#;
+        let collapsed: HashSet<Vec<usize>> = [vec![0, 0]].into_iter().collect();
+        assert_eq!(
+            flatten_text(input, BudgetCfg::unbounded(), &collapsed),
+            "{\n  \"outer\": {\n    \"inner\": { 1 key },\n    \"other\": 2\n  },\n  \"tail\": 3\n}"
+        );
+    }
+
+    #[test]
+    fn tree_counts_global_cap_drops_in_total_omitted() {
+        let inner = format!(
+            "[{}]",
+            (0..500)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let outer = format!(
+            "[{}]",
+            std::iter::repeat_n(inner.as_str(), 500)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let tree = json_tree(outer.as_bytes(), BudgetCfg::default()).unwrap();
+        // Mirrors `pretty_json_streamed`'s `omitted_total` for the same fixture.
+        assert_eq!(tree.omitted, 245_010);
+    }
+
+    #[test]
+    fn tree_matches_streamed_for_nested_array_at_global_cap() {
+        let cfg = BudgetCfg {
+            per_array: 500,
+            global: 1,
+        };
+        let input = "[[1]]";
+        let (res, out) = stream_to_string(input, cfg);
+        assert_eq!(res, PrettyResult::Ok { omitted: 1 });
+        let tree = json_tree(input.as_bytes(), cfg).unwrap();
+        assert_eq!(tree.omitted, 1);
+        assert_eq!(flatten_text(input, cfg, &HashSet::new()), out);
+    }
+
+    #[test]
+    fn per_array_zero_renders_inline_hidden_note_not_empty_brackets() {
+        let cfg = BudgetCfg {
+            per_array: 0,
+            global: 5_000,
+        };
+        let text = flatten_text("[1,2]", cfg, &HashSet::new());
+        assert!(text.contains("… 2 more items"), "{text}");
+        assert!(!text.contains("[]"), "{text}");
+    }
+
+    #[test]
+    fn singular_global_footer_uses_element() {
+        let cfg = BudgetCfg {
+            per_array: 500,
+            global: 1,
+        };
+        let tree = json_tree(b"[[1]]", cfg).unwrap();
+        assert_eq!(tree.omitted_global, 1);
+        let text = flatten_text("[[1]]", cfg, &HashSet::new());
+        assert!(text.contains("… 1 more element elided"), "{text}");
+        assert!(!text.contains("more elements elided"), "{text}");
     }
 }

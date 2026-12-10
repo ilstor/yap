@@ -81,10 +81,10 @@ The TUI uses a Postman-style layout with both **keyboard** and **mouse** support
   malformed variables), clickable `Save` button when dirty, and `Send ▸` button.
 - **Request tabs**: `1 Headers`, `2 Params`, `3 Body`, `4 Pre`, `5 Post`, `6 Global`, and
   `7 Resolved` (live preview of the exact request that will be sent).
-- **Response pane**: status, latency, size, pretty-printed JSON `Body` (large arrays are
-  collapsed by element budget — up to 500 items per array, 5,000 total — with key order
-  preserved), `Headers` tab, and `Tests` tab (showing `client.test(...)` results, logs, and
-  script errors).
+- **Response pane**: status, latency, size, pretty-printed JSON `Body` with click-to-fold
+  sections (`▾`/`▸` gutter markers; large arrays are collapsed by element budget — up to
+  500 items per array, 5,000 total — with key order preserved), `Headers` tab, and
+  `Tests` tab (showing `client.test(...)` results, logs, and script errors).
 
 ### Keyboard shortcuts
 
@@ -120,6 +120,8 @@ The TUI uses a Postman-style layout with both **keyboard** and **mouse** support
 ### Mouse support
 
 - Click any pane to focus it; scroll wheel scrolls whichever pane is under the cursor.
+  In the response **Body** tab, click the `▾` / `▸` gutter marker of a JSON object or
+  array to fold or unfold that section (folded sections show their item count).
 - Click `[◂]` / `[▸ collections]` to collapse or expand the sidebar (even while editing).
 - Click folders (or `..`) to navigate directories, or click any request to select it.
 - Click the method badge to open the HTTP method picker, click the URL to edit with cursor

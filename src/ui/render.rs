@@ -4,9 +4,9 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use super::app::{
-    AddKind, AddModalHitMap, AddStep, App, EditMode, Entry, EnvModalHitMap, HitMap, KvTarget,
-    METHODS, MethodModalHitMap, Pane, RequestTab, ResponseTab, RowKind, TextTarget,
-    ThemeModalHitMap, clamp_editor_scroll, line_number_gutter_width,
+    AddKind, AddModalHitMap, AddStep, App, CollapsibleHit, EditMode, Entry, EnvModalHitMap,
+    HitMap, KvTarget, METHODS, MethodModalHitMap, Pane, RequestTab, ResponseTab, RowKind,
+    TextTarget, ThemeModalHitMap, clamp_editor_scroll, line_number_gutter_width,
 };
 use super::theme::{Theme, ThemePalette};
 use crate::fmt;
@@ -1271,8 +1271,37 @@ fn draw_response(
                 );
             }
             BodyKind::Text => {
-                if let Some(cached) = app.cached_response_body() {
-                    lines.extend(cached.iter().cloned());
+                if let Some(rows) = app.response_rows() {
+                    // Collapsible JSON view: every container header gets a ▾/▸
+                    // gutter marker that `handle_mouse` turns into a fold toggle.
+                    // Rows are pre-flattened on the worker thread — this loop only
+                    // wraps them and records gutter hit areas.
+                    let inner_width = area.width.saturating_sub(2);
+                    let mut visual_row = wrapped_line_count(&lines, inner_width);
+                    for row in rows {
+                        let mut spans = vec![];
+                        let (marker, marker_style) = match &row.toggle {
+                            Some((_, true)) => ("▸ ", palette.muted),
+                            Some((_, false)) => ("▾ ", palette.env_active),
+                            None => ("  ", palette.muted),
+                        };
+                        spans.push(Span::styled(marker, marker_style));
+                        for seg in &row.segs {
+                            let style = if seg.muted { palette.muted } else { palette.base };
+                            spans.push(Span::styled(seg.text.clone(), style));
+                        }
+                        let line = Line::from(spans);
+                        let height = wrapped_line_count(std::slice::from_ref(&line), inner_width);
+                        if let Some((path, _)) = &row.toggle {
+                            hit.response_collapsible.push(CollapsibleHit {
+                                start: visual_row,
+                                height,
+                                path: path.clone(),
+                            });
+                        }
+                        visual_row += height;
+                        lines.push(line);
+                    }
                 } else {
                     let body = pretty_or_raw(record);
                     lines.extend(body.lines().map(|line| Line::from(line.to_string())));
@@ -2122,6 +2151,8 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, palette: &ThemePalette)
             Span::raw(" reload  "),
             Span::styled("^B/\\", palette.key_hint),
             Span::raw(" sidebar  "),
+            Span::styled("click ▾/▸", palette.key_hint),
+            Span::raw(" fold JSON  "),
             Span::styled("M", palette.key_hint),
             Span::raw(" mouse  "),
             Span::styled("?", palette.key_hint),
@@ -2607,6 +2638,86 @@ mod tests {
         assert!(app.mouse_capture());
         app.handle_key(KeyCode::Char('M'), KeyModifiers::NONE);
         assert!(!app.mouse_capture());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn wrapped_json_gutter_clicks_fold_containers_and_border_clicks_are_ignored() {
+        let (mut app, dir) = app();
+        let body = r#"{"note":"alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega one two three four","items":{"id":7,"tags":["a","b"]}}"#;
+        app.start_request();
+        app.finish_request(ResponseRecord {
+            timestamp: "2024-01-01T00:00:00Z".into(),
+            request_ref: "demo/list users".into(),
+            method: "GET".into(),
+            url: "https://api.test/users".into(),
+            status: 200,
+            status_text: "OK".into(),
+            elapsed_ms: 4,
+            size_bytes: body.len() as u64,
+            headers: vec![("content-type".into(), "application/json".into())],
+            content_type: Some("application/json".into()),
+            body_kind: BodyKind::Text,
+            body: body.into(),
+            final_url: "https://api.test/v2/users".into(),
+        });
+
+        // The redirect banner plus the word-wrapped `note` string push the
+        // `items` container gutter well below the first content rows, so the
+        // recorded hit `start` reflects real wrapped line heights.
+        let (text, hit) = render_with_hit(&app, 110, 28);
+        assert!(text.contains("redirected to"), "{text}");
+        let items = hit
+            .response_collapsible
+            .iter()
+            .find(|entry| entry.path == vec![1])
+            .expect("`items` container should have a gutter hit");
+        assert!(items.start > 3, "wrapped rows should push the gutter down: {}", items.start);
+
+        // Click the ▾ gutter on the wrapped `items` header: it folds to a summary.
+        app.handle_mouse(
+            mouse_click(hit.response_area.x + 1, hit.response_area.y + 1 + items.start as u16),
+            &hit,
+        );
+        let (folded_text, _) = render_with_hit(&app, 110, 28);
+        assert!(folded_text.contains("\"items\": { 2 keys }"), "{folded_text}");
+        assert!(folded_text.contains("▸"), "{folded_text}");
+        assert!(!folded_text.contains("\"tags\""), "{folded_text}");
+
+        // Clicking the gutter again unfolds it.
+        let (_, hit) = render_with_hit(&app, 110, 28);
+        let items = hit
+            .response_collapsible
+            .iter()
+            .find(|entry| entry.path == vec![1])
+            .expect("`items` container should have a gutter hit");
+        app.handle_mouse(
+            mouse_click(hit.response_area.x + 1, hit.response_area.y + 1 + items.start as u16),
+            &hit,
+        );
+        assert!(app.collapsed_json().is_empty());
+
+        // A click on the bottom border row of the response area is ignored even
+        // though its content row overlaps a collapsible hit — this height puts
+        // that row exactly on the `items` header.
+        let (_, hit) = render_with_hit(&app, 110, 20);
+        let bottom_content_row = hit.response_area.height as usize - 2;
+        assert!(
+            hit.response_collapsible.iter().any(|entry| {
+                entry.start <= bottom_content_row
+                    && bottom_content_row < entry.start + entry.height
+            }),
+            "bottom border row {bottom_content_row} should overlap a collapsible hit to prove the guard"
+        );
+        app.handle_mouse(
+            mouse_click(
+                hit.response_area.x + 1,
+                hit.response_area.y + hit.response_area.height - 1,
+            ),
+            &hit,
+        );
+        assert!(app.collapsed_json().is_empty());
 
         std::fs::remove_dir_all(&dir).ok();
     }
