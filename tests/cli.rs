@@ -800,3 +800,57 @@ fn debug_flag_dumps_configured_proxy_and_connection_error() {
     assert!(log.contains("Stage:            send"), "{log}");
     assert!(log.contains("Cause-Chain:"), "{log}");
 }
+
+#[test]
+fn dry_run_and_debug_log_bypass_proxy_for_localhost_even_with_env_proxy() {
+    let scratch = Scratch::new();
+    std::fs::write(
+        scratch.dir.join("http-client.env.json"),
+        r#"{
+  "corp": {
+    "http_proxy_host": "proxy.corp.local",
+    "http_proxy_port": 8080
+  }
+}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        scratch.dir.join("demo.http"),
+        "### local\nGET http://api.localhost:3000/ping\n\n### remote\nGET https://localhost.example.com/ping\n",
+    )
+    .unwrap();
+
+    let local_dry = scratch
+        .command()
+        .env("HTTP_PROXY", "http://env-proxy:9999")
+        .env("HTTPS_PROXY", "http://env-proxy:9999")
+        .env("ALL_PROXY", "http://env-proxy:9999")
+        .args(["run", "local", "--env", "corp", "--dry-run", "--debug"])
+        .assert()
+        .success();
+    let local_stdout = String::from_utf8_lossy(&local_dry.get_output().stdout);
+    assert!(!local_stdout.contains("proxy:"), "{local_stdout}");
+
+    let remote_dry = scratch
+        .command()
+        .env("HTTP_PROXY", "http://env-proxy:9999")
+        .env("HTTPS_PROXY", "http://env-proxy:9999")
+        .args(["run", "remote", "--env", "corp", "--dry-run", "--debug"])
+        .assert()
+        .success();
+    let remote_stdout = String::from_utf8_lossy(&remote_dry.get_output().stdout);
+    assert!(
+        remote_stdout.contains("proxy: http://proxy.corp.local:8080"),
+        "{remote_stdout}"
+    );
+
+    let log_text = std::fs::read_to_string(scratch.dir.join("yap-debug.log")).unwrap();
+    assert!(
+        log_text.contains("none (direct; localhost/loopback always bypasses proxy)"),
+        "{log_text}"
+    );
+    assert!(
+        log_text.contains("Proxy:            http://proxy.corp.local:8080"),
+        "{log_text}"
+    );
+}

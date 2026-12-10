@@ -3406,7 +3406,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             root.join("api/health.http"),
-            "### Health\nGET {{base_url}}/health\n",
+            "### Health\nGET {{base_url}}/health\n\n### Local\nGET http://127.0.0.1:8080/health\n",
         )
         .unwrap();
 
@@ -3420,6 +3420,12 @@ mod tests {
             corp_text.contains("proxy: http://proxy.corp.local:8080"),
             "{corp_text}"
         );
+
+        // Localhost/loopback requests in the same `corp` environment bypass the proxy.
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        let local_corp_text = render(&app, 120, 24);
+        assert!(!local_corp_text.contains("proxy.corp.local"), "{local_corp_text}");
+        app.handle_key(KeyCode::Up, KeyModifiers::NONE);
 
         // Switch to `direct` environment: proxy disappears.
         app.handle_key(KeyCode::Char('e'), KeyModifiers::NONE);

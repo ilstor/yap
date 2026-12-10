@@ -144,7 +144,11 @@ fn prepare_inner(
 
     let method = Method::from_bytes(req.method.trim().as_bytes())
         .map_err(|_| PrepareError::InvalidMethod(req.method.clone()))?;
-    let proxy = resolve_proxy(proxy_host_raw.as_deref(), proxy_port_raw.as_deref())?;
+    let proxy = if is_localhost_url(url.as_str()) {
+        None
+    } else {
+        resolve_proxy(proxy_host_raw.as_deref(), proxy_port_raw.as_deref())?
+    };
 
     Ok(PreparedRequest {
         method,
@@ -218,6 +222,49 @@ fn normalize_basic_auth_value(value: &str) -> Option<String> {
 
     let encoded = base64::engine::general_purpose::STANDARD.encode(raw_credentials);
     Some(format!("Basic {encoded}"))
+}
+
+/// Return `true` if `host` refers to localhost, a `*.localhost` subdomain
+/// (RFC 6761), an IPv4/IPv6 loopback address (`127.0.0.0/8`, `::1`,
+/// `::ffff:127.0.0.0/104`), or a local unspecified address (`0.0.0.0`, `::`,
+/// `::ffff:0.0.0.0`).
+pub fn is_localhost_host(raw_host: &str) -> bool {
+    let host = raw_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if host.is_empty() {
+        return false;
+    }
+
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    if name == "localhost" || name.ends_with(".localhost") {
+        return true;
+    }
+
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        return v4.is_loopback() || v4.is_unspecified();
+    }
+
+    if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
+        if v6.is_loopback() || v6.is_unspecified() {
+            return true;
+        }
+        if let Some(v4) = v6.to_ipv4_mapped() {
+            return v4.is_loopback() || v4.is_unspecified();
+        }
+    }
+
+    false
+}
+
+/// Return `true` if `url` targets a localhost or loopback host that must never
+/// be routed through a proxy.
+pub fn is_localhost_url(url: &str) -> bool {
+    Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(is_localhost_host))
+        .unwrap_or(false)
 }
 
 /// Build an environment-specific proxy URL from `http_proxy_host` and
@@ -455,7 +502,9 @@ pub fn send_with_debug(
         builder = builder.timeout(Duration::from_millis(prepared.timeout_ms));
     }
 
-    if let Some(proxy_url) = prepared.proxy.as_deref() {
+    if is_localhost_url(&prepared.url) {
+        builder = builder.no_proxy();
+    } else if let Some(proxy_url) = prepared.proxy.as_deref() {
         let mut proxy = match reqwest::Proxy::all(proxy_url) {
             Ok(p) => p,
             Err(err) => {
@@ -1331,5 +1380,99 @@ mod tests {
         assert!(text.contains("Cause-Chain:"), "{text}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn localhost_and_loopback_urls_bypass_configured_proxy() {
+        let proxy_env = env(&[
+            ("http_proxy_host", "proxy.corp.local"),
+            ("http_proxy_port", "8080"),
+        ]);
+
+        let local_urls = [
+            "http://localhost:8080/api",
+            "http://LOCALHOST./api",
+            "http://api.localhost:3000/v1",
+            "http://sub.api.localhost./v1",
+            "http://127.0.0.1:8080/",
+            "http://127.0.0.2:8080/",
+            "http://127.12.34.56/health",
+            "http://127.255.255.254/",
+            "http://[::1]:8080/",
+            "http://[::ffff:127.0.0.1]:8080/",
+            "http://0.0.0.0:8080/",
+            "http://[::]:8080/",
+            "http://[::ffff:0.0.0.0]:8080/",
+        ];
+        for url in local_urls {
+            let r = RequestDef::new("local", "GET", url);
+            let p = prepare(&r, &proxy_env).unwrap();
+            assert_eq!(p.proxy, None, "expected proxy bypass for {url}");
+        }
+
+        let remote_urls = [
+            "https://example.com/api",
+            "https://localhost.example.com/api",
+            "https://notlocalhost.test/api",
+        ];
+        for url in remote_urls {
+            let r = RequestDef::new("remote", "GET", url);
+            let p = prepare(&r, &proxy_env).unwrap();
+            assert_eq!(
+                p.proxy.as_deref(),
+                Some("http://proxy.corp.local:8080"),
+                "expected proxy for non-localhost {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn send_to_localhost_bypasses_configured_proxy_and_hits_direct_server() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Direct target server on 127.0.0.1.
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let target_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = target.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\ndirect-ok",
+                );
+            }
+        });
+
+        // Dummy proxy that must never be contacted.
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let proxy_hit = Arc::new(AtomicBool::new(false));
+        let proxy_hit_clone = Arc::clone(&proxy_hit);
+
+        let r = RequestDef::new("direct", "GET", format!("http://{target_addr}/hello"));
+        let mut prepared = prepare(
+            &r,
+            &env(&[
+                ("http_proxy_host", &proxy_addr.ip().to_string()),
+                ("http_proxy_port", &proxy_addr.port().to_string()),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(prepared.proxy, None);
+        // Even if someone forces prepared.proxy, send() must still bypass it for localhost.
+        prepared.proxy = Some(format!("http://{proxy_addr}"));
+
+        let out = send(&prepared, "demo/direct").unwrap();
+        if proxy.accept().is_ok() {
+            proxy_hit_clone.store(true, Ordering::SeqCst);
+        }
+        assert_eq!(out.record.status, 200);
+        assert_eq!(out.record.body, "direct-ok");
+        assert!(!proxy_hit.load(Ordering::SeqCst), "proxy must not be hit");
+        let _ = target_handle.join();
     }
 }
