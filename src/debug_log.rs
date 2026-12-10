@@ -493,6 +493,15 @@ pub fn resolve_proxy_report(
 ) -> ProxyReport {
     let env_vars = collect_process_proxy_env(process_env);
 
+    if crate::engine::is_localhost_url(&prepared.url) {
+        return ProxyReport {
+            effective: "none (direct; localhost/loopback always bypasses proxy)".to_string(),
+            source: "localhost bypass (system/env/yap proxies bypassed)".to_string(),
+            proxy_auth: None,
+            env_vars,
+        };
+    }
+
     if let Some(proxy_url) = &prepared.proxy {
         return ProxyReport {
             effective: proxy_url.clone(),
@@ -652,7 +661,7 @@ mod tests {
         let env = vec![
             ("HTTP_PROXY".into(), "http://proxy.local:8080".into()),
             ("HTTPS_PROXY".into(), "http://tls-proxy.local:8443".into()),
-            ("NO_PROXY".into(), "localhost, .internal.corp, 127.0.0.1:9000".into()),
+            ("NO_PROXY".into(), "localhost, .internal.corp, 10.0.0.1:9000".into()),
         ];
 
         let https = sample_prepared("https://api.example.com/items", None);
@@ -669,14 +678,14 @@ mod tests {
         let r = resolve_proxy_report(&bypassed, None, &env);
         assert!(r.effective.contains("bypassed by NO_PROXY"));
 
-        let port_match = sample_prepared("http://127.0.0.1:9000/ping", None);
+        let port_match = sample_prepared("http://10.0.0.1:9000/ping", None);
         assert!(
             resolve_proxy_report(&port_match, None, &env)
                 .effective
                 .contains("NO_PROXY")
         );
 
-        let port_mismatch = sample_prepared("http://127.0.0.1:9001/ping", None);
+        let port_mismatch = sample_prepared("http://10.0.0.1:9001/ping", None);
         assert_eq!(
             resolve_proxy_report(&port_mismatch, None, &env).effective,
             "http://proxy.local:8080"
@@ -810,5 +819,47 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("00 01 ff fe"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn localhost_bypasses_process_env_and_yap_proxy_in_report() {
+        let env = vec![
+            ("HTTP_PROXY".into(), "http://env-proxy:8080".into()),
+            ("HTTPS_PROXY".into(), "http://env-proxy:8443".into()),
+            ("ALL_PROXY".into(), "socks5://env-proxy:1080".into()),
+        ];
+
+        let local_urls = [
+            "http://localhost:8080/api",
+            "http://LOCALHOST./api",
+            "http://api.localhost/v1",
+            "http://127.0.0.1:8080/",
+            "http://127.12.34.56/",
+            "http://[::1]:8080/",
+            "http://[::ffff:127.0.0.1]:8080/",
+            "http://0.0.0.0:8080/",
+            "http://[::]:8080/",
+        ];
+        for url in local_urls {
+            let p = sample_prepared(url, Some("http://yap-proxy:3128"));
+            let r = resolve_proxy_report(&p, Some("Basic abc"), &env);
+            assert!(
+                r.effective.contains("localhost/loopback always bypasses proxy"),
+                "expected localhost bypass for {url}, got: {}",
+                r.effective
+            );
+            assert!(r.source.contains("localhost bypass"), "{}", r.source);
+            assert_eq!(r.proxy_auth, None);
+        }
+
+        for url in [
+            "https://example.com/a",
+            "https://localhost.example.com/a",
+            "https://notlocalhost.test/a",
+        ] {
+            let p = sample_prepared(url, None);
+            let r = resolve_proxy_report(&p, None, &env);
+            assert_eq!(r.effective, "http://env-proxy:8443", "url: {url}");
+        }
     }
 }
