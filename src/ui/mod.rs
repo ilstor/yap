@@ -9,10 +9,10 @@ mod app;
 mod render;
 mod theme;
 
-pub use app::{App, BODY_VIEW_CAP};
+pub use app::{App, BODY_VIEW_CAP, MouseCursor};
 pub use theme::Theme;
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -80,6 +80,24 @@ const TICK: Duration = Duration::from_millis(60);
 const KEYBOARD_ENHANCEMENT_FLAGS: KeyboardEnhancementFlags =
     KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
 
+fn write_mouse_cursor(writer: &mut impl Write, cursor: MouseCursor) -> std::io::Result<()> {
+    writer.write_all(cursor.osc22_sequence().as_bytes())?;
+    writer.flush()
+}
+
+fn reset_mouse_cursor() -> std::io::Result<()> {
+    write_mouse_cursor(&mut std::io::stdout(), MouseCursor::Default)
+}
+
+fn install_cursor_panic_hook() {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = reset_mouse_cursor();
+        let _ = std::io::stdout().execute(DisableMouseCapture);
+        prev_hook(info);
+    }));
+}
+
 fn enable_keyboard_enhancement() -> bool {
     if !matches!(supports_keyboard_enhancement(), Ok(true)) {
         return false;
@@ -113,12 +131,14 @@ pub fn run(store: &Store, options: UiOptions) -> Result<DirSettings> {
             return Err(anyhow::Error::new(error).context("could not take over the terminal"));
         }
     };
+    install_cursor_panic_hook();
     let keyboard_enhanced = enable_keyboard_enhancement();
     if app.mouse_capture() {
         let _ = std::io::stdout().execute(EnableMouseCapture);
     }
     let result = event_loop(&mut terminal, &mut app, keyboard_enhanced, debug_log);
-    // whatever happened above, keyboard enhancement, mouse capture and terminal go back to normal
+    // whatever happened above, pointer cursor, keyboard enhancement, mouse capture and terminal go back to normal
+    let _ = reset_mouse_cursor();
     if keyboard_enhanced {
         let _ = std::io::stdout().execute(PopKeyboardEnhancementFlags);
     }
@@ -138,6 +158,7 @@ fn event_loop(
     let mut worker: Option<thread::JoinHandle<()>> = None;
     let mut hit_map = app::HitMap::default();
     let mut mouse_enabled = app.mouse_capture();
+    let mut last_cursor = MouseCursor::Default;
 
     loop {
         if app.mouse_capture() != mouse_enabled {
@@ -145,6 +166,11 @@ fn event_loop(
             if mouse_enabled {
                 let _ = std::io::stdout().execute(EnableMouseCapture);
             } else {
+                if last_cursor != MouseCursor::Default {
+                    let _ = reset_mouse_cursor();
+                    last_cursor = MouseCursor::Default;
+                }
+                app.clear_mouse_pos();
                 let _ = std::io::stdout().execute(DisableMouseCapture);
             }
         }
@@ -157,6 +183,15 @@ fn event_loop(
             hit_map.body_editor_scroll,
             hit_map.body_editor_inner.height as usize,
         );
+        let desired_cursor = if mouse_enabled {
+            app.mouse_cursor(&hit_map)
+        } else {
+            MouseCursor::Default
+        };
+        if desired_cursor != last_cursor {
+            let _ = write_mouse_cursor(&mut std::io::stdout(), desired_cursor);
+            last_cursor = desired_cursor;
+        }
         if app.quit {
             app.flush_dirty_quietly();
             return Ok(());
@@ -251,6 +286,10 @@ fn event_loop(
         }
 
         if let Some((content, ext)) = app.take_editor_request() {
+            if last_cursor != MouseCursor::Default {
+                let _ = reset_mouse_cursor();
+                last_cursor = MouseCursor::Default;
+            }
             if keyboard_enhanced {
                 let _ = std::io::stdout().execute(PopKeyboardEnhancementFlags);
             }
@@ -329,4 +368,36 @@ fn run_external_editor(content: &str, ext: &str) -> std::io::Result<String> {
 
     let _ = std::fs::remove_file(&temp_path);
     read_result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osc22_sequences_use_w3c_names_and_st_terminator() {
+        assert_eq!(MouseCursor::Default.osc22_sequence(), "\x1b]22;\x1b\\");
+        assert_eq!(MouseCursor::Text.osc22_sequence(), "\x1b]22;text\x1b\\");
+        assert_eq!(
+            MouseCursor::Pointer.osc22_sequence(),
+            "\x1b]22;pointer\x1b\\"
+        );
+        assert_eq!(
+            MouseCursor::NsResize.osc22_sequence(),
+            "\x1b]22;ns-resize\x1b\\"
+        );
+    }
+
+    #[test]
+    fn write_mouse_cursor_emits_expected_osc22_bytes() {
+        let mut buf = Vec::new();
+        write_mouse_cursor(&mut buf, MouseCursor::Text).unwrap();
+        write_mouse_cursor(&mut buf, MouseCursor::Pointer).unwrap();
+        write_mouse_cursor(&mut buf, MouseCursor::NsResize).unwrap();
+        write_mouse_cursor(&mut buf, MouseCursor::Default).unwrap();
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "\x1b]22;text\x1b\\\x1b]22;pointer\x1b\\\x1b]22;ns-resize\x1b\\\x1b]22;\x1b\\"
+        );
+    }
 }

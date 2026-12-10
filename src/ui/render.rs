@@ -4208,4 +4208,235 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn mouse_cursor_reacts_to_hover_targets_and_keyboard_edit_mode_transitions() {
+        use crate::ui::MouseCursor;
+
+        let dir = std::env::temp_dir().join(format!("yap-mouse-cursor-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(&dir);
+        store.ensure_layout().unwrap();
+        let mut col = Collection::new("demo");
+        let mut req = RequestDef::new("users", "GET", "https://example.com/users");
+        req.headers.push(crate::model::Header {
+            name: "Accept".into(),
+            value: "application/json".into(),
+        });
+        req.body = Some(crate::model::Body {
+            lang: BodyLang::Json,
+            content: (0..30)
+                .map(|i| format!("\"k{i}\": {i}"))
+                .collect::<Vec<_>>()
+                .join(",\n"),
+        });
+        col.requests.push(req);
+        store.save_collection(&col).unwrap();
+
+        let mut app = App::load(&store, None).unwrap();
+        app.enter_dir("demo");
+        let resp_body = r#"{"items": [1, 2, 3], "ok": true}"#;
+        app.finish_request(ResponseRecord {
+            timestamp: "2024-01-01T00:00:00Z".into(),
+            request_ref: "demo/users".into(),
+            method: "GET".into(),
+            url: "https://example.com/users".into(),
+            status: 200,
+            status_text: "OK".into(),
+            elapsed_ms: 12,
+            size_bytes: resp_body.len() as u64,
+            headers: vec![("content-type".to_string(), "application/json".to_string())],
+            content_type: Some("application/json".into()),
+            body_kind: BodyKind::Text,
+            body: resp_body.to_string(),
+            final_url: "https://example.com/users".into(),
+        });
+
+        let sync_draw = |app: &mut App| -> HitMap {
+            let (_, hit) = render_with_hit(app, 110, 32);
+            app.sync_scroll_bounds(hit.request_max_scroll, hit.response_max_scroll);
+            app.sync_body_editor_viewport(
+                hit.body_editor_scroll,
+                hit.body_editor_inner.height as usize,
+            );
+            hit
+        };
+
+        let move_to = |app: &mut App, col: u16, row: u16, hit: &HitMap| -> MouseCursor {
+            app.handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Moved,
+                    column: col,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+                hit,
+            );
+            app.mouse_cursor(hit)
+        };
+
+        let hit = sync_draw(&mut app);
+        assert_eq!(app.mouse_cursor(&hit), MouseCursor::Default);
+
+        // Top bar buttons -> Pointer.
+        assert_eq!(
+            move_to(&mut app, hit.sidebar_toggle.x + 1, hit.sidebar_toggle.y, &hit),
+            MouseCursor::Pointer
+        );
+        assert_eq!(
+            move_to(&mut app, hit.theme_badge.x + 1, hit.theme_badge.y, &hit),
+            MouseCursor::Pointer
+        );
+        assert_eq!(
+            move_to(&mut app, hit.env_badge.x + 1, hit.env_badge.y, &hit),
+            MouseCursor::Pointer
+        );
+
+        // List pane is unfocused after finish_request -> Pointer anywhere, then focus it:
+        // `..` and request rows -> Pointer, empty whitespace below -> Default.
+        assert_eq!(
+            move_to(
+                &mut app,
+                hit.list_inner.x + 1,
+                hit.list_inner.y + hit.list_inner.height - 1,
+                &hit
+            ),
+            MouseCursor::Pointer
+        );
+        app.handle_mouse(mouse_click(hit.list_inner.x + 1, hit.list_inner.y + 1), &hit);
+        let hit = sync_draw(&mut app);
+        assert_eq!(
+            move_to(&mut app, hit.list_inner.x + 1, hit.list_inner.y, &hit),
+            MouseCursor::Pointer
+        );
+        assert_eq!(
+            move_to(&mut app, hit.list_inner.x + 1, hit.list_inner.y + 1, &hit),
+            MouseCursor::Pointer
+        );
+        assert_eq!(
+            move_to(
+                &mut app,
+                hit.list_inner.x + 1,
+                hit.list_inner.y + hit.list_inner.height - 1,
+                &hit
+            ),
+            MouseCursor::Default
+        );
+
+        // URL bar controls -> Pointer.
+        assert_eq!(
+            move_to(&mut app, hit.method_badge.x + 1, hit.method_badge.y, &hit),
+            MouseCursor::Pointer
+        );
+        assert_eq!(
+            move_to(&mut app, hit.send_button.x + 1, hit.send_button.y, &hit),
+            MouseCursor::Pointer
+        );
+        assert_eq!(
+            move_to(&mut app, hit.url_edit_text.x + 1, hit.url_edit_text.y, &hit),
+            MouseCursor::Pointer
+        );
+
+        // Pane separator -> NsResize.
+        assert_eq!(
+            move_to(&mut app, hit.pane_separator.x + 2, hit.pane_separator.y, &hit),
+            MouseCursor::NsResize
+        );
+
+        // Status bar (bottom row) -> Default.
+        assert_eq!(move_to(&mut app, 5, 31, &hit), MouseCursor::Default);
+
+        // Unfocused Response pane -> Pointer, then focus Response and check fold gutter vs plain text.
+        assert_eq!(
+            move_to(&mut app, hit.response_area.x + 10, hit.response_area.y + 2, &hit),
+            MouseCursor::Pointer
+        );
+        app.handle_mouse(
+            mouse_click(hit.response_area.x + 10, hit.response_area.y + 2),
+            &hit,
+        );
+        let hit = sync_draw(&mut app);
+        // Plain text inside focused Response pane -> Default.
+        assert_eq!(
+            move_to(&mut app, hit.response_area.x + 10, hit.response_area.y + 2, &hit),
+            MouseCursor::Default
+        );
+        // Border of focused Response pane -> Default.
+        assert_eq!(
+            move_to(&mut app, hit.response_area.x, hit.response_area.y + 2, &hit),
+            MouseCursor::Default
+        );
+        // Collapsible JSON fold gutter -> Pointer.
+        let fold = hit
+            .response_collapsible
+            .first()
+            .expect("expected collapsible JSON entry");
+        assert_eq!(
+            move_to(
+                &mut app,
+                hit.response_area.x + 1,
+                hit.response_area.y + 1 + fold.start as u16,
+                &hit
+            ),
+            MouseCursor::Pointer
+        );
+
+        // Switch to Request pane, Headers tab: header row -> Pointer, keyboard `i` -> Text, `Esc` -> Pointer.
+        app.handle_mouse(
+            mouse_click(hit.request_tabs[0].0.x + 1, hit.request_tabs[0].0.y),
+            &hit,
+        );
+        let hit = sync_draw(&mut app);
+        assert_eq!(
+            move_to(&mut app, hit.request_inner.x + 2, hit.request_inner.y, &hit),
+            MouseCursor::Pointer
+        );
+        app.handle_key(KeyCode::Char('i'), KeyModifiers::NONE);
+        let hit = sync_draw(&mut app);
+        assert_eq!(
+            move_to(&mut app, hit.kv_edit_text.x + 1, hit.kv_edit_text.y, &hit),
+            MouseCursor::Text
+        );
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        let hit = sync_draw(&mut app);
+        assert_ne!(app.mouse_cursor(&hit), MouseCursor::Text);
+
+        // Body tab + scrollbar -> Pointer; keyboard `b` while mouse stays inside editor -> Text; `Esc` -> non-Text.
+        app.set_request_tab(RequestTab::Body);
+        let hit = sync_draw(&mut app);
+        let sb = hit
+            .request_scrollbar
+            .expect("long request body should have a scrollbar");
+        assert_eq!(move_to(&mut app, sb.track.x, sb.track.y, &hit), MouseCursor::Pointer);
+
+        // Park mouse inside body area, then enter EditMode::Body via keyboard `b` without moving mouse.
+        let body_x = hit.request_inner.x + 2;
+        let body_y = hit.request_inner.y + 1;
+        move_to(&mut app, body_x, body_y, &hit);
+        app.handle_key(KeyCode::Char('b'), KeyModifiers::NONE);
+        let hit = sync_draw(&mut app);
+        assert_eq!(app.mouse_cursor(&hit), MouseCursor::Text);
+        // Hovering Request tab while in EditMode::Body -> Pointer.
+        assert_eq!(
+            move_to(&mut app, hit.request_tabs[0].0.x + 1, hit.request_tabs[0].0.y, &hit),
+            MouseCursor::Pointer
+        );
+        // Return mouse inside editor, then press Esc -> immediately exits Text cursor.
+        move_to(&mut app, body_x, body_y, &hit);
+        assert_eq!(app.mouse_cursor(&hit), MouseCursor::Text);
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        let hit = sync_draw(&mut app);
+        assert_eq!(app.mouse_cursor(&hit), MouseCursor::Default);
+
+        // Park mouse on URL text, press `u` via keyboard -> immediately Text, `Esc` -> immediately Pointer.
+        move_to(&mut app, hit.url_edit_text.x + 1, hit.url_edit_text.y, &hit);
+        assert_eq!(app.mouse_cursor(&hit), MouseCursor::Pointer);
+        app.handle_key(KeyCode::Char('u'), KeyModifiers::NONE);
+        let hit = sync_draw(&mut app);
+        assert_eq!(app.mouse_cursor(&hit), MouseCursor::Text);
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        let hit = sync_draw(&mut app);
+        assert_eq!(app.mouse_cursor(&hit), MouseCursor::Pointer);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

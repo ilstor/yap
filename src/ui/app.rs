@@ -470,6 +470,28 @@ fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
         && row < rect.y.saturating_add(rect.height)
 }
 
+/// OS mouse pointer shape emitted via OSC 22 based on what is under the cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MouseCursor {
+    #[default]
+    Default,
+    Text,
+    Pointer,
+    NsResize,
+}
+
+impl MouseCursor {
+    /// Standard OSC 22 escape sequence using W3C CSS cursor names and ST (`ESC \`).
+    pub fn osc22_sequence(self) -> &'static str {
+        match self {
+            Self::Default => "\x1b]22;\x1b\\",
+            Self::Text => "\x1b]22;text\x1b\\",
+            Self::Pointer => "\x1b]22;pointer\x1b\\",
+            Self::NsResize => "\x1b]22;ns-resize\x1b\\",
+        }
+    }
+}
+
 /// Selectable item in the left sidebar: `..`, a directory, or a request entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NavItem {
@@ -540,6 +562,7 @@ pub struct App {
     scrollbar_drag: Option<ScrollbarDrag>,
     editor_requested: bool,
     mouse_capture: bool,
+    last_mouse_pos: Option<(u16, u16)>,
 
     response: Option<ResponseRecord>,
     cached_response_body: Option<CachedResponseBody>,
@@ -747,6 +770,7 @@ impl App {
             scrollbar_drag: None,
             editor_requested: false,
             mouse_capture: true,
+            last_mouse_pos: None,
             response: None,
             cached_response_body: None,
             collapsed_json: HashSet::new(),
@@ -1859,6 +1883,14 @@ impl App {
 
     pub fn mouse_capture(&self) -> bool {
         self.mouse_capture
+    }
+
+    pub fn last_mouse_pos(&self) -> Option<(u16, u16)> {
+        self.last_mouse_pos
+    }
+
+    pub fn clear_mouse_pos(&mut self) {
+        self.last_mouse_pos = None;
     }
 
     pub fn header_cursor(&self) -> usize {
@@ -3173,6 +3205,7 @@ impl App {
                 if self.mouse_capture {
                     self.note("mouse capture: on");
                 } else {
+                    self.last_mouse_pos = None;
                     self.note("mouse capture: off (terminal text selection enabled)");
                 }
             }
@@ -3191,6 +3224,15 @@ impl App {
     pub fn handle_mouse(&mut self, event: MouseEvent, hit: &HitMap) {
         let col = event.column;
         let row = event.row;
+        if matches!(
+            event.kind,
+            MouseEventKind::Moved
+                | MouseEventKind::Down(_)
+                | MouseEventKind::Drag(_)
+                | MouseEventKind::Up(_)
+        ) {
+            self.last_mouse_pos = Some((col, row));
+        }
 
         // Environment Switcher modal captures mouse input while open.
         if self.env_picker_open {
@@ -3640,6 +3682,269 @@ impl App {
                     }) {
                         self.toggle_json_collapse(&entry.path);
                     }
+                }
+            }
+        }
+    }
+
+    /// Compute the OS mouse pointer shape for the last hovered position using the
+    /// most recent frame's [`HitMap`] and current UI state.
+    pub fn mouse_cursor(&self, hit: &HitMap) -> MouseCursor {
+        if !self.mouse_capture {
+            return MouseCursor::Default;
+        }
+        let Some((col, row)) = self.last_mouse_pos else {
+            return MouseCursor::Default;
+        };
+
+        if self.dragging_separator {
+            return MouseCursor::NsResize;
+        }
+        if self.scrollbar_drag.is_some() {
+            return MouseCursor::Pointer;
+        }
+
+        if self.env_picker_open {
+            return self.modal_env_cursor(col, row, hit);
+        }
+        if self.theme_picker_open {
+            return self.modal_theme_cursor(col, row, hit);
+        }
+        if rect_contains(hit.sidebar_toggle, col, row) {
+            return MouseCursor::Pointer;
+        }
+        if let Some(step) = &self.add_dialog {
+            return self.modal_add_cursor(step, col, row, hit);
+        }
+        if self.method_picker_open {
+            return self.modal_method_cursor(col, row, hit);
+        }
+
+        if rect_contains(hit.pane_separator, col, row) {
+            return MouseCursor::NsResize;
+        }
+        if [
+            hit.body_editor_scrollbar,
+            hit.request_scrollbar,
+            hit.response_scrollbar,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|sb| rect_contains(sb.track, col, row))
+        {
+            return MouseCursor::Pointer;
+        }
+
+        if rect_contains(hit.theme_badge, col, row) || rect_contains(hit.env_badge, col, row) {
+            return MouseCursor::Pointer;
+        }
+
+        match &self.edit {
+            EditMode::Body { .. } if rect_contains(hit.body_editor_inner, col, row) => {
+                return MouseCursor::Text;
+            }
+            EditMode::Url { .. } if rect_contains(hit.url_edit_text, col, row) => {
+                return MouseCursor::Text;
+            }
+            EditMode::Kv { .. } if rect_contains(hit.kv_edit_text, col, row) => {
+                return MouseCursor::Text;
+            }
+            _ => {}
+        }
+
+        if rect_contains(hit.url_area, col, row) {
+            if rect_contains(hit.send_button, col, row)
+                || rect_contains(hit.save_button, col, row)
+                || rect_contains(hit.method_badge, col, row)
+            {
+                return MouseCursor::Pointer;
+            }
+            if self.focus != Pane::Url || rect_contains(hit.url_edit_text, col, row) {
+                return MouseCursor::Pointer;
+            }
+            return MouseCursor::Default;
+        }
+
+        if rect_contains(hit.list_area, col, row) {
+            if self.focus != Pane::List {
+                return MouseCursor::Pointer;
+            }
+            if rect_contains(hit.list_inner, col, row) {
+                let visual_row = hit.list_scroll_offset + (row - hit.list_inner.y) as usize;
+                if self
+                    .rows()
+                    .get(visual_row)
+                    .is_some_and(|r| r.nav_index.is_some())
+                {
+                    return MouseCursor::Pointer;
+                }
+            }
+            return MouseCursor::Default;
+        }
+
+        if rect_contains(hit.request_area, col, row) {
+            if hit
+                .request_tabs
+                .iter()
+                .any(|&(r, _)| rect_contains(r, col, row))
+            {
+                return MouseCursor::Pointer;
+            }
+            if self.focus != Pane::Request {
+                return MouseCursor::Pointer;
+            }
+            if matches!(self.edit, EditMode::None) && rect_contains(hit.request_inner, col, row) {
+                let hovered_row = hit.request_scroll_offset + (row - hit.request_inner.y) as usize;
+                if self.request_row_clickable(hovered_row) {
+                    return MouseCursor::Pointer;
+                }
+            }
+            return MouseCursor::Default;
+        }
+
+        if rect_contains(hit.response_area, col, row) {
+            if hit
+                .response_tabs
+                .iter()
+                .any(|&(r, _)| rect_contains(r, col, row))
+            {
+                return MouseCursor::Pointer;
+            }
+            if self.focus != Pane::Response {
+                return MouseCursor::Pointer;
+            }
+            if self.response_tab == ResponseTab::Body {
+                let gutter_x = hit.response_area.x + 1;
+                if col >= gutter_x
+                    && col < gutter_x + 2
+                    && row > hit.response_area.y
+                    && row + 1 < hit.response_area.y + hit.response_area.height
+                {
+                    let scroll = usize::from(self.response_scroll.min(hit.response_max_scroll));
+                    let content_row = scroll + (row - hit.response_area.y - 1) as usize;
+                    if hit.response_collapsible.iter().any(|entry| {
+                        content_row >= entry.start && content_row < entry.start + entry.height.max(1)
+                    }) {
+                        return MouseCursor::Pointer;
+                    }
+                }
+            }
+            return MouseCursor::Default;
+        }
+
+        MouseCursor::Default
+    }
+
+    fn request_row_clickable(&self, hovered_row: usize) -> bool {
+        match self.request_tab {
+            RequestTab::Headers => {
+                let (len, has_auth) = self.selected_entry().map_or((0, false), |e| {
+                    (
+                        e.request.headers.len(),
+                        !matches!(e.request.auth, Auth::None),
+                    )
+                });
+                (len == 0 && !has_auth && hovered_row == 0) || hovered_row < len
+            }
+            RequestTab::Body => {
+                let is_empty = self
+                    .selected_entry()
+                    .is_some_and(|e| e.request.body.is_none() && e.body_file.is_none());
+                is_empty && hovered_row == 0
+            }
+            RequestTab::Pre => {
+                let is_empty = self
+                    .selected_entry()
+                    .is_some_and(|e| e.pre_scripts.is_empty());
+                is_empty && hovered_row == 0
+            }
+            RequestTab::Post => {
+                let is_empty = self
+                    .selected_entry()
+                    .is_some_and(|e| e.post_scripts.is_empty());
+                is_empty && hovered_row == 0
+            }
+            RequestTab::Global => self.session_globals.is_empty() && hovered_row == 0,
+            RequestTab::Resolved => false,
+        }
+    }
+
+    fn modal_env_cursor(&self, col: u16, row: u16, hit: &HitMap) -> MouseCursor {
+        let Some(modal) = &hit.env_modal else {
+            return MouseCursor::Default;
+        };
+        let total = self.env_names.len() + 1;
+        let in_row = rect_contains(modal.envs_inner, col, row)
+            && ((row - modal.envs_inner.y) as usize) < total;
+        if in_row
+            || rect_contains(modal.apply_button, col, row)
+            || rect_contains(modal.secrets_button, col, row)
+            || rect_contains(modal.close_button, col, row)
+        {
+            MouseCursor::Pointer
+        } else {
+            MouseCursor::Default
+        }
+    }
+
+    fn modal_theme_cursor(&self, col: u16, row: u16, hit: &HitMap) -> MouseCursor {
+        let Some(modal) = &hit.theme_modal else {
+            return MouseCursor::Default;
+        };
+        let in_row = rect_contains(modal.themes_inner, col, row)
+            && ((row - modal.themes_inner.y) as usize) < Theme::ALL.len();
+        if in_row
+            || rect_contains(modal.apply_button, col, row)
+            || rect_contains(modal.close_button, col, row)
+        {
+            MouseCursor::Pointer
+        } else {
+            MouseCursor::Default
+        }
+    }
+
+    fn modal_method_cursor(&self, col: u16, row: u16, hit: &HitMap) -> MouseCursor {
+        let Some(modal) = &hit.method_modal else {
+            return MouseCursor::Default;
+        };
+        let in_row = rect_contains(modal.methods_inner, col, row)
+            && ((row - modal.methods_inner.y) as usize) < METHODS.len();
+        if in_row
+            || rect_contains(modal.apply_button, col, row)
+            || rect_contains(modal.close_button, col, row)
+        {
+            MouseCursor::Pointer
+        } else {
+            MouseCursor::Default
+        }
+    }
+
+    fn modal_add_cursor(&self, step: &AddStep, col: u16, row: u16, hit: &HitMap) -> MouseCursor {
+        let Some(modal) = &hit.add_modal else {
+            return MouseCursor::Default;
+        };
+        match step {
+            AddStep::Choose { options, .. } => {
+                let in_row = rect_contains(modal.options_inner, col, row)
+                    && ((row - modal.options_inner.y) as usize) < options.len();
+                if in_row
+                    || rect_contains(modal.confirm_button, col, row)
+                    || rect_contains(modal.cancel_button, col, row)
+                {
+                    MouseCursor::Pointer
+                } else {
+                    MouseCursor::Default
+                }
+            }
+            AddStep::Input { .. } => {
+                if rect_contains(modal.options_inner, col, row) {
+                    MouseCursor::Text
+                } else if rect_contains(modal.confirm_button, col, row)
+                    || rect_contains(modal.cancel_button, col, row)
+                {
+                    MouseCursor::Pointer
+                } else {
+                    MouseCursor::Default
                 }
             }
         }
@@ -5754,6 +6059,161 @@ DELETE {{host}}/{{api}}/users/9
         assert!(!app.is_dragging_separator());
         assert!(matches!(app.edit_mode(), EditMode::Body { .. }));
         assert_eq!(app.focus(), initial_focus);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mouse_moved_updates_last_mouse_pos_without_triggering_clicks_or_focus() {
+        let dir = std::env::temp_dir().join(format!("yap-mouse-move-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(&dir);
+        store.ensure_layout().unwrap();
+        let mut col = Collection::new("demo");
+        col.requests
+            .push(RequestDef::new("one", "GET", "https://example.com"));
+        store.save_collection(&col).unwrap();
+
+        let mut app = App::load(&store, None).unwrap();
+        app.enter_dir("demo");
+        let initial_focus = app.focus();
+        assert_eq!(app.last_mouse_pos(), None);
+
+        let hit = HitMap {
+            url_area: Rect::new(20, 1, 60, 3),
+            url_edit_text: Rect::new(27, 2, 50, 1),
+            pane_separator: Rect::new(20, 15, 60, 1),
+            ..Default::default()
+        };
+
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 30,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hit,
+        );
+        assert_eq!(app.last_mouse_pos(), Some((30, 2)));
+        assert_eq!(app.focus(), initial_focus);
+        assert_eq!(app.edit_mode(), &EditMode::None);
+        assert!(!app.is_dragging_separator());
+        assert_eq!(app.mouse_cursor(&hit), MouseCursor::Pointer);
+
+        // Moving onto separator does not start dragging, only updates cursor to NsResize.
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 30,
+                row: 15,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hit,
+        );
+        assert!(!app.is_dragging_separator());
+        assert_eq!(app.mouse_cursor(&hit), MouseCursor::NsResize);
+
+        // Toggling mouse capture off with `M` clears position and resets cursor to Default.
+        app.handle_key(KeyCode::Char('M'), KeyModifiers::NONE);
+        assert!(!app.mouse_capture());
+        assert_eq!(app.last_mouse_pos(), None);
+        assert_eq!(app.mouse_cursor(&hit), MouseCursor::Default);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mouse_cursor_handles_add_dialog_input_and_active_drags() {
+        let dir = std::env::temp_dir().join(format!("yap-mouse-modals-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(&dir);
+        store.ensure_layout().unwrap();
+        let mut col = Collection::new("demo");
+        col.requests
+            .push(RequestDef::new("one", "GET", "https://example.com"));
+        store.save_collection(&col).unwrap();
+
+        let mut app = App::load(&store, None).unwrap();
+        app.enter_dir("demo");
+
+        let hit = HitMap {
+            pane_separator: Rect::new(20, 15, 60, 1),
+            split_container: Rect::new(20, 4, 60, 20),
+            add_modal: Some(AddModalHitMap {
+                popup: Rect::new(10, 5, 50, 6),
+                options_inner: Rect::new(11, 6, 48, 1),
+                confirm_button: Rect::new(11, 9, 12, 1),
+                cancel_button: Rect::new(25, 9, 10, 1),
+            }),
+            ..Default::default()
+        };
+
+        // Active separator drag keeps NsResize even when mouse drifts outside separator.
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 25,
+                row: 15,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hit,
+        );
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 25,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hit,
+        );
+        assert_eq!(app.mouse_cursor(&hit), MouseCursor::NsResize);
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 25,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hit,
+        );
+
+        // Open AddDialog -> Choose step -> confirm into Input step.
+        app.handle_key(KeyCode::Char(' '), KeyModifiers::NONE);
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 15,
+                row: 6,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hit,
+        );
+        assert_eq!(app.mouse_cursor(&hit), MouseCursor::Pointer);
+
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.mouse_cursor(&hit), MouseCursor::Text);
+
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 15,
+                row: 9,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hit,
+        );
+        assert_eq!(app.mouse_cursor(&hit), MouseCursor::Pointer);
+
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 1,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hit,
+        );
+        assert_eq!(app.mouse_cursor(&hit), MouseCursor::Default);
 
         fs::remove_dir_all(&dir).ok();
     }
