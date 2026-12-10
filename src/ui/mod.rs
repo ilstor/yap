@@ -90,12 +90,15 @@ fn reset_mouse_cursor() -> std::io::Result<()> {
 }
 
 fn install_cursor_panic_hook() {
-    let prev_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let _ = reset_mouse_cursor();
-        let _ = std::io::stdout().execute(DisableMouseCapture);
-        prev_hook(info);
-    }));
+    static HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
+    HOOK_INSTALLED.call_once(|| {
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = reset_mouse_cursor();
+            let _ = std::io::stdout().execute(DisableMouseCapture);
+            prev_hook(info);
+        }));
+    });
 }
 
 fn enable_keyboard_enhancement() -> bool {
