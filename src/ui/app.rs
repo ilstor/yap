@@ -38,7 +38,6 @@ pub enum Pane {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestTab {
     Headers,
-    Params,
     Body,
     Pre,
     Post,
@@ -47,9 +46,8 @@ pub enum RequestTab {
 }
 
 impl RequestTab {
-    pub const ALL: [RequestTab; 7] = [
+    pub const ALL: [RequestTab; 6] = [
         RequestTab::Headers,
-        RequestTab::Params,
         RequestTab::Body,
         RequestTab::Pre,
         RequestTab::Post,
@@ -59,8 +57,7 @@ impl RequestTab {
 
     pub fn next(self) -> Self {
         match self {
-            Self::Headers => Self::Params,
-            Self::Params => Self::Body,
+            Self::Headers => Self::Body,
             Self::Body => Self::Pre,
             Self::Pre => Self::Post,
             Self::Post => Self::Global,
@@ -72,8 +69,7 @@ impl RequestTab {
     pub fn prev(self) -> Self {
         match self {
             Self::Headers => Self::Resolved,
-            Self::Params => Self::Headers,
-            Self::Body => Self::Params,
+            Self::Body => Self::Headers,
             Self::Pre => Self::Body,
             Self::Post => Self::Pre,
             Self::Global => Self::Post,
@@ -107,13 +103,6 @@ pub enum RequestView {
     Prepared,
 }
 
-/// Which key-value table is being edited inline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KvTarget {
-    Header,
-    Param,
-}
-
 /// Which multi-line text buffer is being edited in `EditMode::Body`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextTarget {
@@ -132,7 +121,6 @@ pub enum EditMode {
         cursor: usize,
     },
     Kv {
-        target: KvTarget,
         row: Option<usize>,
         value: String,
         cursor: usize,
@@ -205,54 +193,34 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// All query parameters visible in the Params tab: inline URL query pairs
-    /// followed by structured `request.query` pairs.
-    pub fn all_query_params(&self) -> Vec<(String, String)> {
-        let mut out = Vec::new();
-        if let Some((_, query_str)) = self.request.url.split_once('?') {
-            let query_str = query_str.split('#').next().unwrap_or(query_str);
-            for part in query_str.split('&') {
-                if part.is_empty() {
-                    continue;
-                }
-                match part.split_once('=') {
-                    Some((k, v)) => out.push((k.to_string(), v.to_string())),
-                    None => out.push((part.to_string(), String::new())),
-                }
-            }
-        }
-        out.extend(self.request.query.iter().cloned());
-        out
-    }
-
-    /// Move any `?k=v&...` pairs embedded in `request.url` into `request.query`
-    /// so Params tab edits and `.http` serialization never duplicate params.
-    pub fn normalize_query_params(&mut self) {
-        let Some((base, rest)) = self.request.url.split_once('?') else {
+    /// Fold any structured `request.query` pairs (e.g. from multi-line `.http`
+    /// continuations or legacy JSON store entries) directly into `request.url`
+    /// so every query parameter is visible and editable in the URL bar.
+    fn inline_query_into_url(req: &mut RequestDef) {
+        if req.query.is_empty() {
             return;
+        }
+        let (base, frag) = match req.url.split_once('#') {
+            Some((b, f)) => (b.to_string(), Some(f.to_string())),
+            None => (req.url.clone(), None),
         };
-        let (query_str, fragment) = match rest.split_once('#') {
-            Some((q, f)) => (q, Some(f)),
-            None => (rest, None),
-        };
-        let mut extracted = Vec::new();
-        for part in query_str.split('&') {
-            if part.is_empty() {
-                continue;
-            }
-            match part.split_once('=') {
-                Some((k, v)) => extracted.push((k.to_string(), v.to_string())),
-                None => extracted.push((part.to_string(), String::new())),
+        let mut url = base;
+        let mut has_query = url.contains('?');
+        for (k, v) in std::mem::take(&mut req.query) {
+            let sep = if has_query { '&' } else { '?' };
+            has_query = true;
+            url.push(sep);
+            url.push_str(&k);
+            if !v.is_empty() {
+                url.push('=');
+                url.push_str(&v);
             }
         }
-        let mut new_url = base.to_string();
-        if let Some(frag) = fragment {
-            new_url.push('#');
-            new_url.push_str(frag);
+        if let Some(f) = frag {
+            url.push('#');
+            url.push_str(&f);
         }
-        self.request.url = new_url;
-        extracted.extend(std::mem::take(&mut self.request.query));
-        self.request.query = extracted;
+        req.url = url;
     }
 
     /// Preview text for an external `< ./file` or `<@ ./file` body.
@@ -468,7 +436,6 @@ pub struct App {
     request_scroll: u16,
     request_max_scroll: Option<u16>,
     header_cursor: usize,
-    param_cursor: usize,
     prepared: Option<Result<PreparedRequest, String>>,
 
     dirty: HashSet<usize>,
@@ -532,7 +499,8 @@ impl App {
         let mut known_dirs = Vec::new();
         for collection in store.list_collections()? {
             known_dirs.push(collection.name.clone());
-            for request in collection.requests {
+            for mut request in collection.requests {
+                Entry::inline_query_into_url(&mut request);
                 entries.push(Entry {
                     collection: collection.name.clone(),
                     file: None,
@@ -588,11 +556,13 @@ impl App {
             }
             for (fi, file) in col.files.iter().enumerate() {
                 for (ri, http_req) in file.parsed.requests.iter().enumerate() {
+                    let mut request = http_req.request.clone();
+                    Entry::inline_query_into_url(&mut request);
                     entries.push(Entry {
                         collection: col.name.clone(),
                         file: Some(file.name.clone()),
                         file_path: Some(file.path.clone()),
-                        request: http_req.request.clone(),
+                        request,
                         workspace_target: Some(TargetIndex {
                             collection: ci,
                             file: fi,
@@ -669,7 +639,6 @@ impl App {
             request_scroll: 0,
             request_max_scroll: None,
             header_cursor: 0,
-            param_cursor: 0,
             prepared: None,
             dirty: HashSet::new(),
             last_edit_at: None,
@@ -746,7 +715,6 @@ impl App {
                 self.dirty.clear();
                 self.edit = EditMode::None;
                 self.header_cursor = 0;
-                self.param_cursor = 0;
                 self.env_index = current_env
                     .as_ref()
                     .and_then(|name| self.env_names.iter().position(|n| n == name));
@@ -1794,10 +1762,6 @@ impl App {
         self.header_cursor
     }
 
-    pub fn param_cursor(&self) -> usize {
-        self.param_cursor
-    }
-
     fn select_nav_index(&mut self, next: usize) {
         if next < self.nav_items.len() && next != self.selected {
             self.flush_dirty_quietly();
@@ -1805,7 +1769,6 @@ impl App {
             self.request_scroll = 0;
             self.response_scroll = 0;
             self.header_cursor = 0;
-            self.param_cursor = 0;
             self.load_environment();
             self.recompute_prepared();
         }
@@ -1839,7 +1802,6 @@ impl App {
             self.request_scroll = 0;
             self.response_scroll = 0;
             self.header_cursor = 0;
-            self.param_cursor = 0;
             self.load_environment();
             self.recompute_prepared();
         }
@@ -1998,8 +1960,10 @@ impl App {
         {
             match entry.read_body_file_preview() {
                 Some(Ok(content)) => {
-                    let lang = infer_body_lang(&req, &content);
-                    req.body = Some(Body { lang, content });
+                    req.body = Some(Body {
+                        lang: BodyLang::Json,
+                        content,
+                    });
                     render_body = body_file.resolve_variables;
                 }
                 Some(Err(err)) => return Err(err),
@@ -2155,17 +2119,6 @@ impl App {
                         (self.header_cursor as isize + delta).clamp(0, (len - 1) as isize) as usize;
                 }
             }
-            RequestTab::Params => {
-                let len = self
-                    .selected_entry()
-                    .map_or(0, |e| e.all_query_params().len());
-                if len == 0 {
-                    self.scroll_focused(delta);
-                } else {
-                    self.param_cursor =
-                        (self.param_cursor as isize + delta).clamp(0, (len - 1) as isize) as usize;
-                }
-            }
             RequestTab::Body
             | RequestTab::Pre
             | RequestTab::Post
@@ -2191,29 +2144,6 @@ impl App {
         self.note(&format!("method: {next}"));
     }
 
-    fn cycle_body_lang(&mut self) {
-        let Some(idx) = self.selected_entry_index() else {
-            return;
-        };
-        let Some(body) = self.entries[idx].request.body.as_mut() else {
-            self.note("no inline body — press b to add one");
-            return;
-        };
-        body.lang = match body.lang {
-            BodyLang::Text => BodyLang::Json,
-            BodyLang::Json => BodyLang::Form,
-            BodyLang::Form => BodyLang::Text,
-        };
-        let label = match body.lang {
-            BodyLang::Json => "JSON",
-            BodyLang::Form => "Form",
-            BodyLang::Text => "Text",
-        };
-        self.mark_dirty(idx);
-        self.recompute_prepared();
-        self.note(&format!("body type: {label}"));
-    }
-
     fn start_url_edit(&mut self) {
         let Some(entry) = self.selected_entry() else {
             return;
@@ -2232,16 +2162,6 @@ impl App {
             RequestTab::Headers => {
                 self.focus = Pane::Request;
                 self.edit = EditMode::Kv {
-                    target: KvTarget::Header,
-                    row: None,
-                    value: String::new(),
-                    cursor: 0,
-                };
-            }
-            RequestTab::Params => {
-                self.focus = Pane::Request;
-                self.edit = EditMode::Kv {
-                    target: KvTarget::Param,
                     row: None,
                     value: String::new(),
                     cursor: 0,
@@ -2252,7 +2172,7 @@ impl App {
             RequestTab::Post => self.start_text_edit(TextTarget::Post),
             RequestTab::Global => self.start_text_edit(TextTarget::Global),
             RequestTab::Resolved => {
-                self.note("switch to Headers (1), Params (2), Body (3), Pre (4), Post (5), or Global (6) to edit");
+                self.note("switch to Headers (1), Body (2), Pre (3), Post (4), or Global (5) to edit");
             }
         }
     }
@@ -2274,31 +2194,6 @@ impl App {
                 let value = format!("{}: {}", headers[row].name, headers[row].value);
                 let cursor = value.chars().count();
                 self.edit = EditMode::Kv {
-                    target: KvTarget::Header,
-                    row: Some(row),
-                    value,
-                    cursor,
-                };
-            }
-            RequestTab::Params => {
-                self.focus = Pane::Request;
-                self.entries[idx].normalize_query_params();
-                let params = &self.entries[idx].request.query;
-                if params.is_empty() {
-                    self.start_add_for_current_tab();
-                    return;
-                }
-                let row = self.param_cursor.min(params.len() - 1);
-                self.param_cursor = row;
-                let (k, v) = &params[row];
-                let value = if v.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{k}={v}")
-                };
-                let cursor = value.chars().count();
-                self.edit = EditMode::Kv {
-                    target: KvTarget::Param,
                     row: Some(row),
                     value,
                     cursor,
@@ -2309,7 +2204,7 @@ impl App {
             RequestTab::Post => self.start_text_edit(TextTarget::Post),
             RequestTab::Global => self.start_text_edit(TextTarget::Global),
             RequestTab::Resolved => {
-                self.note("switch to Headers (1), Params (2), Body (3), Pre (4), Post (5), or Global (6) to edit — or u for URL");
+                self.note("switch to Headers (1), Body (2), Pre (3), Post (4), or Global (5) to edit — or u for URL");
             }
         }
     }
@@ -2330,19 +2225,6 @@ impl App {
                 self.mark_dirty(idx);
                 self.recompute_prepared();
                 self.note("header removed");
-            }
-            RequestTab::Params => {
-                self.entries[idx].normalize_query_params();
-                let params = &mut self.entries[idx].request.query;
-                if params.is_empty() {
-                    return;
-                }
-                let row = self.param_cursor.min(params.len() - 1);
-                params.remove(row);
-                self.param_cursor = row.min(params.len().saturating_sub(1));
-                self.mark_dirty(idx);
-                self.recompute_prepared();
-                self.note("param removed");
             }
             RequestTab::Body
             | RequestTab::Pre
@@ -2573,13 +2455,10 @@ impl App {
             entry.request.body = None;
             entry.body_file = None;
         } else {
-            let lang = entry
-                .request
-                .body
-                .as_ref()
-                .map(|b| b.lang)
-                .unwrap_or_else(|| infer_body_lang(&entry.request, &content));
-            entry.request.body = Some(Body { lang, content });
+            entry.request.body = Some(Body {
+                lang: BodyLang::Json,
+                content,
+            });
             entry.body_file = None;
         }
         self.mark_dirty(idx);
@@ -2723,22 +2602,7 @@ impl App {
         self.editor_requested = false;
         let entry = self.selected_entry()?;
         let content = Self::initial_body_text(entry);
-        let ext = match entry.request.body.as_ref().map(|b| b.lang) {
-            Some(BodyLang::Json) => "json",
-            Some(BodyLang::Form | BodyLang::Text) => "txt",
-            None => {
-                if entry
-                    .request
-                    .explicit_content_type()
-                    .is_some_and(|ct| ct.to_ascii_lowercase().contains("json"))
-                {
-                    "json"
-                } else {
-                    "txt"
-                }
-            }
-        };
-        Some((content, ext.to_string()))
+        Some((content, "json".to_string()))
     }
 
     /// Apply a body string returned from an external `$EDITOR` session.
@@ -2821,8 +2685,10 @@ impl App {
         {
             match entry.read_body_file_preview() {
                 Some(Ok(content)) => {
-                    let lang = infer_body_lang(&request, &content);
-                    request.body = Some(Body { lang, content });
+                    request.body = Some(Body {
+                        lang: BodyLang::Json,
+                        content,
+                    });
                     render_body = body_file.resolve_variables;
                 }
                 Some(Err(err)) => {
@@ -3107,14 +2973,13 @@ impl App {
                 self.open_add_dialog();
             }
 
-            // Direct Postman request tabs (1–7) and [ / ] tab cycling.
+            // Direct Postman request tabs (1–6) and [ / ] tab cycling.
             KeyCode::Char('1') => self.set_request_tab(RequestTab::Headers),
-            KeyCode::Char('2') => self.set_request_tab(RequestTab::Params),
-            KeyCode::Char('3') => self.set_request_tab(RequestTab::Body),
-            KeyCode::Char('4') => self.set_request_tab(RequestTab::Pre),
-            KeyCode::Char('5') => self.set_request_tab(RequestTab::Post),
-            KeyCode::Char('6') => self.set_request_tab(RequestTab::Global),
-            KeyCode::Char('7') => self.set_request_tab(RequestTab::Resolved),
+            KeyCode::Char('2') => self.set_request_tab(RequestTab::Body),
+            KeyCode::Char('3') => self.set_request_tab(RequestTab::Pre),
+            KeyCode::Char('4') => self.set_request_tab(RequestTab::Post),
+            KeyCode::Char('5') => self.set_request_tab(RequestTab::Global),
+            KeyCode::Char('6') => self.set_request_tab(RequestTab::Resolved),
             KeyCode::Char('[') => self.set_request_tab(self.request_tab.prev()),
             KeyCode::Char(']') => self.set_request_tab(self.request_tab.next()),
             KeyCode::Char('p') => self.toggle_view(),
@@ -3134,7 +2999,6 @@ impl App {
                 }
             }
             KeyCode::Char('b') => self.start_body_edit(),
-            KeyCode::Char('t') => self.cycle_body_lang(),
 
             // Enter opens directory in List, or jumps to URL pane for editing on a request;
             // Ctrl+Enter sends from any pane.
@@ -3499,20 +3363,6 @@ impl App {
                             }
                         }
                     }
-                    RequestTab::Params => {
-                        let len = self
-                            .selected_entry()
-                            .map_or(0, |e| e.all_query_params().len());
-                        if len == 0 && clicked_row == 0 {
-                            self.start_add_for_current_tab();
-                        } else if clicked_row < len {
-                            if was_focused && self.param_cursor == clicked_row {
-                                self.start_edit_for_current_tab();
-                            } else {
-                                self.param_cursor = clicked_row;
-                            }
-                        }
-                    }
                     RequestTab::Body => {
                         let is_empty_body = self
                             .selected_entry()
@@ -3659,7 +3509,7 @@ impl App {
             self.move_selection(dir);
         } else if rect_contains(hit.request_area, col, row) {
             match self.request_tab {
-                RequestTab::Headers | RequestTab::Params => self.navigate_request_pane(dir),
+                RequestTab::Headers => self.navigate_request_pane(dir),
                 RequestTab::Body
                 | RequestTab::Pre
                 | RequestTab::Post
@@ -3701,17 +3551,10 @@ impl App {
                 }
                 true
             }
-            EditMode::Kv {
-                target, row, value, ..
-            } => {
-                if !self.commit_kv_edit(target, row, &value) {
+            EditMode::Kv { row, value, .. } => {
+                if !self.commit_kv_edit(row, &value) {
                     let cursor = value.chars().count();
-                    self.edit = EditMode::Kv {
-                        target,
-                        row,
-                        value,
-                        cursor,
-                    };
+                    self.edit = EditMode::Kv { row, value, cursor };
                     return false;
                 }
                 true
@@ -3782,12 +3625,7 @@ impl App {
                     }
                 }
             }
-            EditMode::Kv {
-                target,
-                row,
-                value,
-                cursor,
-            } => {
+            EditMode::Kv { row, value, cursor } => {
                 if has_non_text_modifier(modifiers) {
                     self.edit = mode;
                     return;
@@ -3797,10 +3635,9 @@ impl App {
                         self.note("edit cancelled");
                     }
                     KeyCode::Enter => {
-                        let target = *target;
                         let row = *row;
                         let raw = value.clone();
-                        if !self.commit_kv_edit(target, row, &raw) {
+                        if !self.commit_kv_edit(row, &raw) {
                             self.edit = mode;
                         }
                     }
@@ -3947,68 +3784,34 @@ impl App {
         }
     }
 
-    fn commit_kv_edit(&mut self, target: KvTarget, row: Option<usize>, raw: &str) -> bool {
+    fn commit_kv_edit(&mut self, row: Option<usize>, raw: &str) -> bool {
         let Some(idx) = self.selected_entry_index() else {
             return true;
         };
-        match target {
-            KvTarget::Header => {
-                let Some((name, val)) = raw.split_once(':') else {
-                    self.note("header format: Name: Value");
-                    return false;
-                };
-                let name = name.trim().to_string();
-                let value = val.trim().to_string();
-                if name.is_empty() {
-                    self.note("header name cannot be empty");
-                    return false;
-                }
-                let headers = &mut self.entries[idx].request.headers;
-                if let Some(i) = row
-                    && i < headers.len()
-                {
-                    headers[i] = Header { name, value };
-                    self.header_cursor = i;
-                } else {
-                    headers.push(Header { name, value });
-                    self.header_cursor = headers.len() - 1;
-                }
-                self.mark_dirty(idx);
-                self.recompute_prepared();
-                self.note("header updated");
-                true
-            }
-            KvTarget::Param => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    self.note("param format: key=value");
-                    return false;
-                }
-                let (k, v) = match trimmed.split_once('=') {
-                    Some((k, v)) => (k.trim().to_string(), v.trim().to_string()),
-                    None => (trimmed.to_string(), String::new()),
-                };
-                if k.is_empty() {
-                    self.note("param key cannot be empty");
-                    return false;
-                }
-                self.entries[idx].normalize_query_params();
-                let params = &mut self.entries[idx].request.query;
-                if let Some(i) = row
-                    && i < params.len()
-                {
-                    params[i] = (k, v);
-                    self.param_cursor = i;
-                } else {
-                    params.push((k, v));
-                    self.param_cursor = params.len() - 1;
-                }
-                self.mark_dirty(idx);
-                self.recompute_prepared();
-                self.note("param updated");
-                true
-            }
+        let Some((name, val)) = raw.split_once(':') else {
+            self.note("header format: Name: Value");
+            return false;
+        };
+        let name = name.trim().to_string();
+        let value = val.trim().to_string();
+        if name.is_empty() {
+            self.note("header name cannot be empty");
+            return false;
         }
+        let headers = &mut self.entries[idx].request.headers;
+        if let Some(i) = row
+            && i < headers.len()
+        {
+            headers[i] = Header { name, value };
+            self.header_cursor = i;
+        } else {
+            headers.push(Header { name, value });
+            self.header_cursor = headers.len() - 1;
+        }
+        self.mark_dirty(idx);
+        self.recompute_prepared();
+        self.note("header updated");
+        true
     }
 
     fn handle_env_picker_key(&mut self, code: KeyCode) {
@@ -4318,24 +4121,6 @@ fn collect_workspace_dirs(root: &std::path::Path, dir: &std::path::Path, out: &m
     }
 }
 
-fn infer_body_lang(req: &RequestDef, content: &str) -> BodyLang {
-    if let Some(ct) = req.explicit_content_type() {
-        let lower = ct.to_ascii_lowercase();
-        if lower.contains("json") {
-            return BodyLang::Json;
-        }
-        if lower.contains("x-www-form-urlencoded") {
-            return BodyLang::Form;
-        }
-    }
-    let trimmed = content.trim_start();
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        BodyLang::Json
-    } else {
-        BodyLang::Text
-    }
-}
-
 fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
     s.char_indices()
         .nth(char_idx)
@@ -4564,8 +4349,10 @@ mod tests {
         let (mut app, _dir) = app_with(collections(), vec![]);
         assert_eq!(app.request_tab(), RequestTab::Headers);
         app_handle(&mut app, KeyCode::Char('2'));
-        assert_eq!(app.request_tab(), RequestTab::Params);
+        assert_eq!(app.request_tab(), RequestTab::Body);
         app_handle(&mut app, KeyCode::Char('3'));
+        assert_eq!(app.request_tab(), RequestTab::Pre);
+        app_handle(&mut app, KeyCode::Char('2'));
         assert_eq!(app.request_tab(), RequestTab::Body);
         app_handle(&mut app, KeyCode::Char('p'));
         assert_eq!(app.request_tab(), RequestTab::Resolved);
@@ -4994,25 +4781,18 @@ DELETE {{host}}/{{api}}/users/9
         app_handle(&mut app, KeyCode::Char('d'));
         assert_eq!(app.selected_entry().unwrap().request.headers.len(), 2);
 
-        // 4. Params tab: edit normalizes inline `?role=admin&active=1` into query vec
-        app_handle(&mut app, KeyCode::Char('2'));
-        app_handle(&mut app, KeyCode::Char('i'));
-        for _ in 0..5 {
+        // 4. Query params live directly in the URL: edit `?role=admin&active=1` -> `?role=owner&active=1`
+        app_handle(&mut app, KeyCode::Char('u'));
+        for _ in 0..14 {
             app_handle(&mut app, KeyCode::Backspace);
         }
-        type_text(&mut app, "owner");
+        type_text(&mut app, "owner&active=1");
         app_handle(&mut app, KeyCode::Enter);
         assert_eq!(
             app.selected_entry().unwrap().request.url,
-            "{{host}}/{{api}}/users"
+            "{{host}}/{{api}}/users?role=owner&active=1"
         );
-        assert_eq!(
-            app.selected_entry().unwrap().request.query,
-            vec![
-                ("role".into(), "owner".into()),
-                ("active".into(), "1".into()),
-            ]
-        );
+        assert!(app.selected_entry().unwrap().request.query.is_empty());
 
         // 5. Inline multi-line Body edit (`b`), Enter creates new line, Esc commits
         app_handle(&mut app, KeyCode::Char('b'));
@@ -5048,9 +4828,10 @@ DELETE {{host}}/{{api}}/users/9
 
         let on_disk = fs::read_to_string(&file_path).unwrap();
         assert!(on_disk.contains("@api = v1"), "{on_disk}");
-        assert!(on_disk.contains("POST {{host}}/{{api}}/users"), "{on_disk}");
-        assert!(on_disk.contains("?role=owner"), "{on_disk}");
-        assert!(on_disk.contains("&active=1"), "{on_disk}");
+        assert!(
+            on_disk.contains("POST {{host}}/{{api}}/users?role=owner&active=1"),
+            "{on_disk}"
+        );
         assert!(on_disk.contains("X-Trace: xyz"), "{on_disk}");
         assert!(on_disk.contains("\"name\": \"Ada\""), "{on_disk}");
         assert!(on_disk.contains("### Keep intact"), "{on_disk}");
@@ -5058,6 +4839,26 @@ DELETE {{host}}/{{api}}/users/9
             on_disk.contains("DELETE {{host}}/{{api}}/users/9"),
             "{on_disk}"
         );
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn multiline_http_query_continuations_are_inlined_into_the_url() {
+        let root = std::env::temp_dir().join(format!("yap-ui-qinline-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("users")).unwrap();
+        fs::write(
+            root.join("users/list.http"),
+            "### List\nGET https://api.test/users\n  ?limit=10\n  &sort=name\n",
+        )
+        .unwrap();
+
+        let ws = Workspace::load(&root).unwrap();
+        let mut app = App::load_workspace(ws, None).unwrap();
+        app.enter_dir("users");
+        let req = &app.selected_entry().unwrap().request;
+        assert_eq!(req.url, "https://api.test/users?limit=10&sort=name");
+        assert!(req.query.is_empty());
 
         fs::remove_dir_all(&root).ok();
     }
@@ -5073,7 +4874,7 @@ DELETE {{host}}/{{api}}/users/9
         app.handle_key(KeyCode::Char('e'), KeyModifiers::CONTROL);
         let (content, ext) = app.take_editor_request().expect("editor request queued");
         assert_eq!(content, "");
-        assert_eq!(ext, "txt");
+        assert_eq!(ext, "json");
         assert!(app.take_editor_request().is_none());
 
         app.apply_edited_body("{\"hello\":\"world\"}\n".into());
@@ -5082,7 +4883,7 @@ DELETE {{host}}/{{api}}/users/9
         assert_eq!(body.lang, BodyLang::Json);
         assert_eq!(body.content, "{\"hello\":\"world\"}");
 
-        // Cycle body type JSON -> Form
+        // Pressing `t` is a no-op: TUI inline bodies stay JSON-only.
         app_handle(&mut app, KeyCode::Char('t'));
         assert_eq!(
             app.selected_entry()
@@ -5092,7 +4893,7 @@ DELETE {{host}}/{{api}}/users/9
                 .as_ref()
                 .unwrap()
                 .lang,
-            BodyLang::Form
+            BodyLang::Json
         );
 
         // Ctrl+S persists to the legacy Store as well

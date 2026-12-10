@@ -5,12 +5,12 @@ use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use super::app::{
     AddKind, AddModalHitMap, AddStep, App, CollapsibleHit, EditMode, Entry, EnvModalHitMap,
-    HitMap, KvTarget, METHODS, MethodModalHitMap, Pane, RequestTab, ResponseTab, RowKind,
-    TextTarget, ThemeModalHitMap, clamp_editor_scroll, line_number_gutter_width,
+    HitMap, METHODS, MethodModalHitMap, Pane, RequestTab, ResponseTab, RowKind, TextTarget,
+    ThemeModalHitMap, clamp_editor_scroll, line_number_gutter_width,
 };
 use super::theme::{Theme, ThemePalette};
 use crate::fmt;
-use crate::model::{Auth, AuthLocation, BodyKind, BodyLang, Environment, ResponseRecord};
+use crate::model::{Auth, AuthLocation, BodyKind, Environment, ResponseRecord};
 use crate::script;
 use crate::template::{self, VarStatus};
 
@@ -513,50 +513,43 @@ fn draw_request(
 
     let header_count =
         entry.request.headers.len() + usize::from(!matches!(entry.request.auth, Auth::None));
-    let param_count = entry.all_query_params().len();
     let body_label = if let Some(bf) = &entry.body_file {
         if bf.resolve_variables {
-            "3 Body (<@file)".to_string()
+            "2 Body (<@file)".to_string()
         } else {
-            "3 Body (<file)".to_string()
+            "2 Body (<file)".to_string()
         }
-    } else if let Some(body) = &entry.request.body {
-        let lang = match body.lang {
-            BodyLang::Json => "JSON",
-            BodyLang::Form => "Form",
-            BodyLang::Text => "Text",
-        };
-        format!("3 Body ({lang})")
+    } else if entry.request.body.is_some() {
+        "2 Body (JSON)".to_string()
     } else {
-        "3 Body".to_string()
+        "2 Body".to_string()
     };
 
     let pre_label = if entry.pre_scripts.is_empty() {
-        "4 Pre".to_string()
+        "3 Pre".to_string()
     } else {
-        "4 Pre •".to_string()
+        "3 Pre •".to_string()
     };
     let post_label = if entry.post_scripts.is_empty() {
-        "5 Post".to_string()
+        "4 Post".to_string()
     } else {
-        "5 Post •".to_string()
+        "4 Post •".to_string()
     };
     let (g_vars, g_scripts) = app.current_file_global_setup();
     let global_label = if g_vars.is_empty() && g_scripts.is_empty() && app.session_globals().is_empty()
     {
-        "6 Global".to_string()
+        "5 Global".to_string()
     } else {
-        "6 Global •".to_string()
+        "5 Global •".to_string()
     };
 
     let tab_labels = [
         (RequestTab::Headers, format!("1 Headers ({header_count})")),
-        (RequestTab::Params, format!("2 Params ({param_count})")),
         (RequestTab::Body, body_label),
         (RequestTab::Pre, pre_label),
         (RequestTab::Post, post_label),
         (RequestTab::Global, global_label),
-        (RequestTab::Resolved, "7 Resolved".to_string()),
+        (RequestTab::Resolved, "6 Resolved".to_string()),
     ];
 
     let mut title_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
@@ -668,7 +661,7 @@ fn draw_request(
         return;
     }
 
-    // Optional inline KV editor prompt at the bottom of the Headers/Params pane.
+    // Optional inline KV editor prompt at the bottom of the Headers pane.
     let (content_area, kv_prompt_area) = if matches!(app.edit_mode(), EditMode::Kv { .. }) {
         let [top, bottom] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
@@ -684,13 +677,6 @@ fn draw_request(
                 .then_some(app.header_cursor())
                 .filter(|_| !entry.request.headers.is_empty());
             (render_request_headers(entry, cursor, env, palette), cursor)
-        }
-        RequestTab::Params => {
-            let has_params = !entry.all_query_params().is_empty();
-            let cursor = req_focused
-                .then_some(app.param_cursor())
-                .filter(|_| has_params);
-            (render_request_params(entry, cursor, env, palette), cursor)
         }
         RequestTab::Body => (render_request_body(entry, env, palette), None),
         RequestTab::Pre => (
@@ -734,21 +720,12 @@ fn draw_request(
         content_area,
     );
 
-    if let (
-        Some(prompt_area),
-        EditMode::Kv {
-            target,
-            row,
-            value,
-            cursor,
-        },
-    ) = (kv_prompt_area, app.edit_mode())
+    if let (Some(prompt_area), EditMode::Kv { row, value, cursor }) =
+        (kv_prompt_area, app.edit_mode())
     {
-        let label = match (target, row) {
-            (KvTarget::Header, None) => " add header (Name: Value): ",
-            (KvTarget::Header, Some(_)) => " edit header (Name: Value): ",
-            (KvTarget::Param, None) => " add param (key=value): ",
-            (KvTarget::Param, Some(_)) => " edit param (key=value): ",
+        let label = match row {
+            None => " add header (Name: Value): ",
+            Some(_) => " edit header (Name: Value): ",
         };
         let prefix_w = (label.chars().count() as u16).saturating_add(1);
         hit.kv_edit_text = Rect {
@@ -868,22 +845,6 @@ fn render_request_headers(
     )
 }
 
-fn render_request_params(
-    entry: &Entry,
-    selected_row: Option<usize>,
-    env: &Environment,
-    palette: &ThemePalette,
-) -> Vec<Line<'static>> {
-    let pairs = entry.all_query_params();
-    render_kv_rows(
-        &pairs,
-        "(no query parameters — click or press a to add)",
-        selected_row,
-        Some(env),
-        palette,
-    )
-}
-
 fn render_request_body(
     entry: &Entry,
     env: &Environment,
@@ -942,14 +903,10 @@ fn render_request_body(
         ];
     };
 
-    let formatted = if body.lang == BodyLang::Json {
-        serde_json::from_str::<serde_json::Value>(body.content.trim())
-            .ok()
-            .and_then(|v| serde_json::to_string_pretty(&v).ok())
-            .unwrap_or_else(|| body.content.clone())
-    } else {
-        body.content.clone()
-    };
+    let formatted = serde_json::from_str::<serde_json::Value>(body.content.trim())
+        .ok()
+        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+        .unwrap_or_else(|| body.content.clone());
 
     formatted
         .lines()
@@ -2132,9 +2089,9 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, palette: &ThemePalette)
             Span::styled("u", palette.key_hint),
             Span::raw(" url  "),
             Span::styled("a/i/d", palette.key_hint),
-            Span::raw(" hdr/param  "),
-            Span::styled("b/t", palette.key_hint),
-            Span::raw(" body/type  "),
+            Span::raw(" hdr  "),
+            Span::styled("b", palette.key_hint),
+            Span::raw(" body  "),
             Span::styled("^E", palette.key_hint),
             Span::raw(" $EDITOR  "),
             Span::styled("^S", palette.key_hint),
@@ -2167,7 +2124,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, palette: &ThemePalette)
         Line::from(vec![
             Span::styled(format!(" {pos} "), palette.muted),
             Span::styled("· ", palette.muted),
-            Span::styled("1-7", palette.key_hint),
+            Span::styled("1-6", palette.key_hint),
             Span::raw(" tabs  "),
             Span::styled("m/u/a/i/b", palette.key_hint),
             Span::raw(" edit  "),
@@ -2190,7 +2147,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect, palette: &ThemePalette)
 mod tests {
     use super::*;
     use crate::http_file::{PRIVATE_ENV_FILE, PUBLIC_ENV_FILE};
-    use crate::model::{Body, Collection, Environment, RequestDef};
+    use crate::model::{Body, BodyLang, Collection, Environment, RequestDef};
     use crate::store::Store;
     use crate::workspace::Workspace;
     use ratatui::Terminal;
@@ -2293,8 +2250,8 @@ mod tests {
         assert!(headers_view.contains("Accept"), "{headers_view}");
         assert!(headers_view.contains("application/json"), "{headers_view}");
 
-        // Tab 3 (Body): pretty-printed JSON body, separate from headers
-        app.handle_key(KeyCode::Char('3'), KeyModifiers::NONE);
+        // Tab 2 (Body): pretty-printed JSON body, separate from headers
+        app.handle_key(KeyCode::Char('2'), KeyModifiers::NONE);
         let body_view = render(&app, 110, 28);
         assert!(body_view.contains("\"name\": \"Ada\""), "{body_view}");
         assert!(body_view.contains("{{base_url}}/users"), "{body_view}");
@@ -2762,21 +2719,14 @@ mod tests {
         assert!(matches!(app.edit_mode(), EditMode::Url { cursor: 2, .. }));
         app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
 
-        // 3. Clicking empty-state prompts in Headers, Params, and Body opens inline add/edit.
-        // `list users` has no headers, no params, and no body.
+        // 3. Clicking empty-state prompts in Headers and Body opens inline add/edit.
+        // `list users` has no headers and no body.
         let (_, hit) = render_with_hit(&app, 110, 28);
         app.handle_mouse(
             mouse_click(hit.request_inner.x + 2, hit.request_inner.y),
             &hit,
         );
-        assert!(matches!(
-            app.edit_mode(),
-            EditMode::Kv {
-                target: KvTarget::Header,
-                row: None,
-                ..
-            }
-        ));
+        assert!(matches!(app.edit_mode(), EditMode::Kv { row: None, .. }));
         // Type into KV prompt, then click inside KV text to reposition cursor.
         for ch in "X-Test: 1".chars() {
             app.handle_key(KeyCode::Char(ch), KeyModifiers::NONE);
@@ -2787,30 +2737,6 @@ mod tests {
             &hit_kv,
         );
         assert!(matches!(app.edit_mode(), EditMode::Kv { cursor: 3, .. }));
-        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
-
-        // Switch to Params tab and click empty row 0 -> opens add param prompt.
-        let (_, hit) = render_with_hit(&app, 110, 28);
-        let params_tab = hit
-            .request_tabs
-            .iter()
-            .find(|(_, tab)| *tab == RequestTab::Params)
-            .unwrap()
-            .0;
-        app.handle_mouse(mouse_click(params_tab.x + 1, params_tab.y), &hit);
-        let (_, hit) = render_with_hit(&app, 110, 28);
-        app.handle_mouse(
-            mouse_click(hit.request_inner.x + 2, hit.request_inner.y),
-            &hit,
-        );
-        assert!(matches!(
-            app.edit_mode(),
-            EditMode::Kv {
-                target: KvTarget::Param,
-                row: None,
-                ..
-            }
-        ));
         app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
 
         // Switch to `create user` (has JSON body), switch to Body tab, click once while
@@ -2996,8 +2922,7 @@ mod tests {
             Some((Color::White, Color::Red))
         );
 
-        // Params tab: file-level `@file_var` is yellow, missing `{{bad_param}}` is red.
-        app.handle_key(KeyCode::Char('2'), KeyModifiers::NONE);
+        // Query params in URL bar: file-level `@file_var` is yellow, missing `{{bad_param}}` is red.
         assert_eq!(
             find_token_style(&app, 140, 28, "{{file_var}}"),
             Some((Color::Yellow, Color::Reset))
@@ -3007,8 +2932,8 @@ mod tests {
             Some((Color::White, Color::Red))
         );
 
-        // Body tab: `{{host}}` is yellow, `{{missing_body}}` is red.
-        app.handle_key(KeyCode::Char('3'), KeyModifiers::NONE);
+        // Body tab (2): `{{host}}` is yellow, `{{missing_body}}` is red.
+        app.handle_key(KeyCode::Char('2'), KeyModifiers::NONE);
         assert_eq!(
             find_token_style(&app, 140, 28, "{{missing_body}}"),
             Some((Color::White, Color::Red))
@@ -3320,7 +3245,7 @@ mod tests {
 
         let mut app = App::load(&store, None).unwrap();
         app.enter_dir("demo");
-        app.handle_key(KeyCode::Char('3'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('2'), KeyModifiers::NONE);
         app.handle_key(KeyCode::Tab, KeyModifiers::NONE); // Url
         app.handle_key(KeyCode::Tab, KeyModifiers::NONE); // Request
 
@@ -3366,17 +3291,17 @@ mod tests {
         assert_eq!(env.get("shared"), Some("from-a"));
         assert_eq!(env.get("collide"), Some("from-b"));
 
-        // 4 Pre, 5 Post, 6 Global tabs render their content cleanly on a 140+ col terminal.
-        app.handle_key(KeyCode::Char('5'), KeyModifiers::NONE);
+        // 3 Pre, 4 Post, 5 Global tabs render their content cleanly on a 140+ col terminal.
+        app.handle_key(KeyCode::Char('4'), KeyModifiers::NONE);
         assert_eq!(app.request_tab(), RequestTab::Post);
         let post_text = render(&app, 150, 28);
-        assert!(post_text.contains("4 Pre"), "{post_text}");
-        assert!(post_text.contains("5 Post •"), "{post_text}");
-        assert!(post_text.contains("6 Global •"), "{post_text}");
-        assert!(post_text.contains("7 Resolved"), "{post_text}");
+        assert!(post_text.contains("3 Pre"), "{post_text}");
+        assert!(post_text.contains("4 Post •"), "{post_text}");
+        assert!(post_text.contains("5 Global •"), "{post_text}");
+        assert!(post_text.contains("6 Resolved"), "{post_text}");
         assert!(post_text.contains("client.test('ok'"), "{post_text}");
 
-        app.handle_key(KeyCode::Char('6'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('5'), KeyModifiers::NONE);
         assert_eq!(app.request_tab(), RequestTab::Global);
         let global_text = render(&app, 150, 28);
         assert!(global_text.contains("@collide"), "{global_text}");
@@ -3450,7 +3375,7 @@ mod tests {
         let ws = crate::workspace::Workspace::load(&root).unwrap();
         let mut app = App::load_workspace(ws, Some("corp")).unwrap();
         app.enter_dir("api");
-        app.handle_key(KeyCode::Char('7'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('6'), KeyModifiers::NONE);
 
         let corp_text = render(&app, 120, 24);
         assert!(

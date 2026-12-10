@@ -79,8 +79,9 @@ The TUI uses a Postman-style layout with both **keyboard** and **mouse** support
 - **Method & URL bar**: color-coded method badge (with method picker modal), live `{{var}}`
   highlighting (**yellow** for valid/resolved variables, **red highlight** for unresolved or
   malformed variables), clickable `Save` button when dirty, and `Send ▸` button.
-- **Request tabs**: `1 Headers`, `2 Params`, `3 Body`, `4 Pre`, `5 Post`, `6 Global`, and
-  `7 Resolved` (live preview of the exact request that will be sent).
+- **Request tabs**: `1 Headers`, `2 Body` (JSON), `3 Pre`, `4 Post`, `5 Global`, and
+  `6 Resolved` (live preview of the exact request that will be sent). Query parameters live
+  directly in the URL bar.
 - **Response pane**: status, latency, size, pretty-printed JSON `Body` with click-to-fold
   sections (`▾`/`▸` gutter markers; large arrays are collapsed by element budget — up to
   500 items per array, 5,000 total — with key order preserved), `Headers` tab, and
@@ -97,14 +98,14 @@ The TUI uses a Postman-style layout with both **keyboard** and **mouse** support
 | `Backspace` | Go up to parent directory (`..`) in Collections |
 | `Space` | Open contextual Add dialog in Collections (new folder, `.http` file, or request) |
 | `Enter` | Enter folder or jump to URL edit from Collections; edit focused row/tab in URL/Request |
-| `1`–`7` or `[` `]` | Switch Request tabs (`Headers`, `Params`, `Body`, `Pre`, `Post`, `Global`, `Resolved`) |
+| `1`–`6` or `[` `]` | Switch Request tabs (`Headers`, `Body`, `Pre`, `Post`, `Global`, `Resolved`) |
 | `H` | Cycle Response tabs (`Body` / `Headers` / `Tests`) |
 | `Ctrl+Enter` or `Ctrl+R` | Send the selected request from any pane |
 | `m` | Cycle HTTP method (`GET` → `POST` → `PUT` → `PATCH` → `DELETE` → …) |
-| `u` | Edit URL inline (live variable validation) |
-| `a` / `i` / `d` | Add / edit / delete a Header or Query Param inline |
-| `Delete` | Delete selected request in Collections, or selected Header/Param row |
-| `b` / `t` | Edit request body inline / cycle body type (`JSON`, `Form`, `Text`) |
+| `u` | Edit URL (including query parameters) inline with live variable validation |
+| `a` / `i` / `d` | Add / edit / delete a Header inline |
+| `Delete` | Delete selected request in Collections, or selected Header row |
+| `b` | Edit JSON request body inline |
 | `Ctrl+E` | Edit request body in `$VISUAL` / `$EDITOR` |
 | `Ctrl+S` | Save edits back to the `.http` file (or JSON collection) |
 | `Ctrl+D` | Duplicate the selected request |
@@ -126,7 +127,7 @@ The TUI uses a Postman-style layout with both **keyboard** and **mouse** support
 - Click folders (or `..`) to navigate directories, or click any request to select it.
 - Click the method badge to open the HTTP method picker, click the URL to edit with cursor
   placement, click **`Save`** (when dirty) to save, or click **`Send ▸`** to send.
-- Click Request/Response tabs, click Header/Param rows to select and click again to edit,
+- Click Request/Response tabs, click Header rows to select and click again to edit,
   click empty-state prompts to add/edit, and click inside inline editors (`Url`, `Kv`, `Body`)
   to position the cursor directly.
 - Click `[ Theme: … ]` to open the Theme Switcher modal with live preview, or click
