@@ -3679,12 +3679,10 @@ impl App {
             let thumb_len = sb.thumb_len as usize;
             let travel = track_h.saturating_sub(thumb_len);
             let desired_start = (rel_row as usize).saturating_sub(thumb_len / 2).min(travel);
-            let next_scroll = if travel == 0 {
-                0
-            } else {
-                (desired_start * sb.max_scroll + travel / 2) / travel
-            }
-            .min(sb.max_scroll);
+            let next_scroll = (desired_start * sb.max_scroll + travel / 2)
+                .checked_div(travel)
+                .unwrap_or(0)
+                .min(sb.max_scroll);
             self.apply_scrollbar_scroll(target, next_scroll);
             (rel_row as usize).saturating_sub(desired_start) as u16
         };
@@ -5554,10 +5552,12 @@ DELETE {{host}}/{{api}}/users/9
             thumb_len: 2,
             max_scroll: 40,
         };
-        let mut hit = HitMap::default();
-        hit.request_scrollbar = Some(sb);
-        hit.request_area = Rect::new(30, 4, 52, 12);
-        hit.request_inner = Rect::new(31, 5, 49, 10);
+        let hit = HitMap {
+            request_scrollbar: Some(sb),
+            request_area: Rect::new(30, 4, 52, 12),
+            request_inner: Rect::new(31, 5, 49, 10),
+            ..HitMap::default()
+        };
 
         // 1. Grab thumb at offset 1 (row = 6); scroll must not jump on mouse-down.
         app.handle_mouse(
