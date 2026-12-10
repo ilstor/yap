@@ -210,7 +210,8 @@ Per-environment HTTP proxy support: set `http_proxy_host` and `http_proxy_port` 
 environment (`http-client.env.json`, `http-client.private.env.json`, or `yap env set`) to
 route requests for that environment through `http://<http_proxy_host>:<http_proxy_port>`
 (overrides the OS system proxy; leave `http_proxy_host` empty in another environment to
-disable it).
+disable it). Localhost and loopback addresses (`localhost`, `*.localhost`, `127.0.0.0/8`,
+`::1`, `0.0.0.0`) always bypass proxies.
 
 In the TUI, valid variables (present in the active environment, file-level `@var`, or
 built-in dynamic variables) are highlighted in **yellow**, while unresolved or malformed
