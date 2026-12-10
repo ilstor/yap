@@ -293,6 +293,36 @@ pub enum AddStep {
     },
 }
 
+pub const DEFAULT_REQUEST_SPLIT_RATIO: f32 = 0.42;
+pub const MIN_PANE_HEIGHT: u16 = 4;
+
+/// Compute `(request_height, separator_height, response_height)` for a vertical
+/// split container of `total_height` rows given `ratio` in `[0.0, 1.0]`.
+pub fn compute_split_heights(total_height: u16, ratio: f32) -> (u16, u16, u16) {
+    if total_height == 0 {
+        return (0, 0, 0);
+    }
+    if total_height == 1 {
+        return (1, 0, 0);
+    }
+    if total_height == 2 {
+        return (1, 0, 1);
+    }
+
+    let avail = total_height - 1;
+    let min_each = if avail >= MIN_PANE_HEIGHT * 2 {
+        MIN_PANE_HEIGHT
+    } else {
+        (avail / 2).max(1)
+    };
+    let max_req = avail - min_each;
+    let clamped_ratio = ratio.clamp(0.0, 1.0);
+    let desired = (avail as f32 * clamped_ratio).round() as u16;
+    let req_h = desired.clamp(min_each, max_req);
+    let resp_h = avail - req_h;
+    (req_h, 1, resp_h)
+}
+
 /// Clickable screen regions recorded during the most recent frame draw so
 /// [`App::handle_mouse`] can hit-test without knowing layout geometry.
 #[derive(Debug, Clone, Default)]
@@ -316,6 +346,8 @@ pub struct HitMap {
     pub body_editor_inner: Rect,
     pub body_editor_scroll: usize,
     pub request_tabs: Vec<(Rect, RequestTab)>,
+    pub split_container: Rect,
+    pub pane_separator: Rect,
     pub response_area: Rect,
     pub response_max_scroll: u16,
     pub response_tabs: Vec<(Rect, ResponseTab)>,
@@ -459,6 +491,8 @@ pub struct App {
     run_requested: bool,
     show_help: bool,
     theme: Theme,
+    request_split_ratio: f32,
+    dragging_separator: bool,
 
     pub quit: bool,
 }
@@ -659,6 +693,8 @@ impl App {
             run_requested: false,
             show_help: false,
             theme: Theme::Default,
+            request_split_ratio: DEFAULT_REQUEST_SPLIT_RATIO,
+            dragging_separator: false,
             quit: false,
         };
         app.load_environment();
@@ -1760,6 +1796,30 @@ impl App {
 
     pub fn header_cursor(&self) -> usize {
         self.header_cursor
+    }
+
+    pub fn request_split_ratio(&self) -> f32 {
+        self.request_split_ratio
+    }
+
+    pub fn is_dragging_separator(&self) -> bool {
+        self.dragging_separator
+    }
+
+    fn update_split_from_row(&mut self, row: u16, split_container: Rect) {
+        if split_container.height < 3 {
+            return;
+        }
+        let avail = split_container.height - 1;
+        let min_each = if avail >= MIN_PANE_HEIGHT * 2 {
+            MIN_PANE_HEIGHT
+        } else {
+            (avail / 2).max(1)
+        };
+        let max_req = avail - min_each;
+        let rel = row.saturating_sub(split_container.y);
+        let req_h = rel.clamp(min_each, max_req);
+        self.request_split_ratio = req_h as f32 / avail as f32;
     }
 
     fn select_nav_index(&mut self, next: usize) {
@@ -3144,7 +3204,19 @@ impl App {
                 self.handle_mouse_scroll(col, row, 1, hit);
                 return;
             }
-            MouseEventKind::Down(MouseButton::Left) => {}
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.dragging_separator {
+                    self.update_split_from_row(row, hit.split_container);
+                }
+                return;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.dragging_separator = false;
+                return;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.dragging_separator = false;
+            }
             _ => return,
         }
 
@@ -3198,6 +3270,12 @@ impl App {
                 }
                 _ => {}
             }
+            return;
+        }
+
+        // Separator drag works even while an inline edit mode is active, without cancelling it.
+        if rect_contains(hit.pane_separator, col, row) {
+            self.dragging_separator = true;
             return;
         }
 
@@ -5247,5 +5325,142 @@ DELETE {{host}}/{{api}}/users/9
         );
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn split_heights_enforce_minimums_and_handle_tiny_terminals() {
+        assert_eq!(compute_split_heights(0, 0.42), (0, 0, 0));
+        assert_eq!(compute_split_heights(1, 0.42), (1, 0, 0));
+        assert_eq!(compute_split_heights(2, 0.42), (1, 0, 1));
+        assert_eq!(compute_split_heights(3, 0.42), (1, 1, 1));
+
+        // Tiny terminal below 2 * MIN_PANE_HEIGHT + 1: neither pane collapses to 0.
+        for h in 3..=8 {
+            let (req, sep, resp) = compute_split_heights(h, 0.0);
+            assert_eq!(sep, 1, "height {h}");
+            assert!(req >= 1 && resp >= 1, "height {h}: req={req}, resp={resp}");
+            assert_eq!(req + sep + resp, h);
+
+            let (req_hi, sep_hi, resp_hi) = compute_split_heights(h, 1.0);
+            assert_eq!(sep_hi, 1, "height {h}");
+            assert!(
+                req_hi >= 1 && resp_hi >= 1,
+                "height {h}: req={req_hi}, resp={resp_hi}"
+            );
+            assert_eq!(req_hi + sep_hi + resp_hi, h);
+        }
+
+        // Normal terminal: clamped to MIN_PANE_HEIGHT on both extremes.
+        let (req_min, sep, resp_max) = compute_split_heights(21, 0.0);
+        assert_eq!((req_min, sep, resp_max), (MIN_PANE_HEIGHT, 1, 16));
+        let (req_max, sep, resp_min) = compute_split_heights(21, 1.0);
+        assert_eq!((req_max, sep, resp_min), (16, 1, MIN_PANE_HEIGHT));
+    }
+
+    #[test]
+    fn separator_drag_updates_ratio_clamps_preserves_edit_and_does_not_leak_clicks() {
+        let dir = std::env::temp_dir().join(format!("yap-app-split-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(&dir);
+        store.ensure_layout().unwrap();
+        let mut col = Collection::new("demo");
+        col.requests.push(RequestDef {
+            name: "ping".into(),
+            method: "GET".into(),
+            url: "https://example.com".into(),
+            ..RequestDef::default()
+        });
+        store.save_collection(&col).unwrap();
+
+        let mut app = App::load(&store, None).unwrap();
+        app.enter_dir("demo");
+        assert!((app.request_split_ratio() - DEFAULT_REQUEST_SPLIT_RATIO).abs() < 1e-6);
+        assert!(!app.is_dragging_separator());
+
+        // Enter Body edit mode and focus Request pane so we can verify drag
+        // neither cancels edit mode nor leaks focus to Response.
+        app.set_request_tab(RequestTab::Body);
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE); // List -> Url
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE); // Url -> Request
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE); // Request Body -> EditMode::Body
+        assert!(matches!(app.edit_mode(), EditMode::Body { .. }));
+        let initial_focus = app.focus();
+
+        let split_container = Rect::new(30, 4, 70, 21); // avail = 20
+        let (req_h, _, _) = compute_split_heights(split_container.height, app.request_split_ratio());
+        let sep_rect = Rect::new(30, split_container.y + req_h, 70, 1);
+        let hit = HitMap {
+            split_container,
+            pane_separator: sep_rect,
+            request_area: Rect::new(30, 4, 70, req_h),
+            response_area: Rect::new(30, sep_rect.y + 1, 70, 21 - req_h - 1),
+            ..HitMap::default()
+        };
+
+        // Mouse down on separator starts drag without cancelling edit mode.
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: sep_rect.x + 5,
+                row: sep_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hit,
+        );
+        assert!(app.is_dragging_separator());
+        assert!(matches!(app.edit_mode(), EditMode::Body { .. }));
+        assert_eq!(app.focus(), initial_focus);
+
+        // Drag down to row 18 (rel = 14 out of 20 -> 0.70).
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: sep_rect.x + 5,
+                row: split_container.y + 14,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hit,
+        );
+        assert!((app.request_split_ratio() - 0.70).abs() < 1e-4);
+        assert!(matches!(app.edit_mode(), EditMode::Body { .. }));
+
+        // Drag above top clamps to MIN_PANE_HEIGHT (4 / 20 = 0.20).
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: sep_rect.x + 5,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hit,
+        );
+        assert!((app.request_split_ratio() - 0.20).abs() < 1e-4);
+
+        // Drag below bottom clamps to avail - MIN_PANE_HEIGHT (16 / 20 = 0.80).
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: sep_rect.x + 5,
+                row: 40,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hit,
+        );
+        assert!((app.request_split_ratio() - 0.80).abs() < 1e-4);
+
+        // Mouse up ends drag cleanly.
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: sep_rect.x + 5,
+                row: 40,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hit,
+        );
+        assert!(!app.is_dragging_separator());
+        assert!(matches!(app.edit_mode(), EditMode::Body { .. }));
+        assert_eq!(app.focus(), initial_focus);
+
+        fs::remove_dir_all(&dir).ok();
     }
 }

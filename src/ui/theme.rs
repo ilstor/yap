@@ -105,6 +105,8 @@ pub struct ThemePalette {
     pub panel_focused: Style,
     pub panel_unfocused: Style,
     pub panel_editing: Style,
+    pub pane_separator: Style,
+    pub pane_separator_dragging: Style,
 
     pub collection_header: Style,
     pub collection_header_selected: Style,
@@ -195,6 +197,8 @@ impl ThemePalette {
             panel_focused: Style::new().fg(Color::Cyan),
             panel_unfocused: Style::new().fg(Color::DarkGray),
             panel_editing: Style::new().fg(Color::Yellow),
+            pane_separator: Style::new().fg(Color::DarkGray),
+            pane_separator_dragging: Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
 
             collection_header: Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
             collection_header_selected: Style::new()
@@ -304,6 +308,11 @@ impl ThemePalette {
             panel_focused: Style::new().fg(Color::Yellow),
             panel_unfocused: Style::new().fg(Color::Cyan),
             panel_editing: Style::new().fg(Color::LightYellow),
+            pane_separator: Style::new().fg(Color::Cyan),
+            pane_separator_dragging: Style::new()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
 
             collection_header: Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
             collection_header_selected: Style::new()
@@ -418,6 +427,11 @@ impl ThemePalette {
             panel_focused: Style::new().fg(Color::White),
             panel_unfocused: Style::new().fg(Color::Cyan),
             panel_editing: Style::new().fg(Color::Yellow),
+            pane_separator: Style::new().fg(Color::Cyan),
+            pane_separator_dragging: Style::new()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
 
             collection_header: Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
             collection_header_selected: Style::new()
@@ -535,6 +549,8 @@ impl ThemePalette {
             panel_focused: Style::new().fg(BRIGHT),
             panel_unfocused: Style::new().fg(DIM),
             panel_editing: Style::new().fg(ORANGE),
+            pane_separator: Style::new().fg(DIM),
+            pane_separator_dragging: Style::new().fg(ORANGE).add_modifier(Modifier::BOLD),
 
             collection_header: Style::new().fg(BRIGHT).add_modifier(Modifier::BOLD),
             collection_header_selected: Style::new()
@@ -651,6 +667,8 @@ impl ThemePalette {
             panel_focused: Style::new().fg(PURPLE),
             panel_unfocused: Style::new().fg(COMMENT),
             panel_editing: Style::new().fg(YELLOW),
+            pane_separator: Style::new().fg(COMMENT),
+            pane_separator_dragging: Style::new().fg(YELLOW).add_modifier(Modifier::BOLD),
 
             collection_header: Style::new().fg(PINK).add_modifier(Modifier::BOLD),
             collection_header_selected: Style::new()
