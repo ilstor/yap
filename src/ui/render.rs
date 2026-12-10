@@ -7,7 +7,7 @@ use super::app::{
     AddKind, AddModalHitMap, AddStep, App, CollapsibleHit, EditMode, Entry, EnvModalHitMap,
     HitMap, METHODS, MethodModalHitMap, Pane, RequestTab, ResponseTab, RowKind, ScrollbarHit,
     ScrollbarTarget, TextTarget, ThemeModalHitMap, clamp_editor_scroll, compute_scrollbar_hit,
-    line_number_gutter_width,
+    compute_split_heights, line_number_gutter_width,
 };
 use super::theme::{Theme, ThemePalette};
 use crate::fmt;
@@ -38,12 +38,23 @@ pub fn draw(frame: &mut Frame, app: &App) -> HitMap {
         (Some(list_area), right_area)
     };
 
-    let [url_area, request_area, response_area] = Layout::vertical([
+    let [url_area, split_container] = Layout::vertical([
         Constraint::Length(3),
-        Constraint::Percentage(42),
-        Constraint::Min(5),
+        Constraint::Min(1),
     ])
     .areas(right_area);
+
+    let (req_h, sep_h, resp_h) =
+        compute_split_heights(split_container.height, app.request_split_ratio());
+    let [request_area, separator_area, response_area] = Layout::vertical([
+        Constraint::Length(req_h),
+        Constraint::Length(sep_h),
+        Constraint::Length(resp_h),
+    ])
+    .areas(split_container);
+
+    hit.split_container = split_container;
+    hit.pane_separator = separator_area;
 
     draw_top_bar(frame, app, top_area, &mut hit, &palette);
     if let Some(list_area) = list_area {
@@ -51,6 +62,7 @@ pub fn draw(frame: &mut Frame, app: &App) -> HitMap {
     }
     draw_url_bar(frame, app, url_area, &mut hit, &palette);
     draw_request(frame, app, request_area, &mut hit, &palette);
+    draw_pane_separator(frame, app, separator_area, &palette);
     draw_response(frame, app, response_area, &mut hit, &palette);
     draw_status(frame, app, status_area, &palette);
 
@@ -72,6 +84,32 @@ pub fn draw(frame: &mut Frame, app: &App) -> HitMap {
 
 fn focused(app: &App, pane: Pane) -> bool {
     app.focus() == pane
+}
+
+fn draw_pane_separator(frame: &mut Frame, app: &App, area: Rect, palette: &ThemePalette) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let style = if app.is_dragging_separator() {
+        palette.pane_separator_dragging
+    } else {
+        palette.pane_separator
+    };
+    let handle = " ═══ ";
+    let w = area.width as usize;
+    let handle_len = handle.chars().count();
+    let line_text = if w <= handle_len {
+        "─".repeat(w)
+    } else {
+        let side = w - handle_len;
+        let left = side / 2;
+        let right = side - left;
+        format!("{}{}{}", "─".repeat(left), handle, "─".repeat(right))
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(line_text, style))),
+        area,
+    );
 }
 
 fn sidebar_width(app: &App, total_width: u16) -> u16 {
@@ -2813,7 +2851,7 @@ mod tests {
         // A click on the bottom border row of the response area is ignored even
         // though its content row overlaps a collapsible hit — this height puts
         // that row exactly on the `items` header.
-        let (_, hit) = render_with_hit(&app, 110, 20);
+        let (_, hit) = render_with_hit(&app, 110, 21);
         let bottom_content_row = hit.response_area.height as usize - 2;
         assert!(
             hit.response_collapsible.iter().any(|entry| {
@@ -3935,6 +3973,232 @@ mod tests {
         let (_, hit_resp_scrolled) = sync_draw(&mut app);
         assert!(app.scroll() > 0);
         assert_eq!(hit_resp_scrolled.response_collapsible.len(), hit_resp.response_collapsible.len());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pane_separator_renders_in_default_and_norton_themes_with_drag_highlight() {
+        let (mut app, dir) = app();
+
+        let assert_theme_separator = |app: &mut App, theme: Theme| {
+            let palette = theme.palette();
+            let mut terminal =
+                Terminal::new(ratatui::backend::TestBackend::new(110, 26)).unwrap();
+            let mut hit = HitMap::default();
+            terminal
+                .draw(|frame| {
+                    hit = draw(frame, app);
+                })
+                .unwrap();
+
+            assert_eq!(hit.pane_separator.height, 1);
+            assert_eq!(
+                hit.pane_separator.y,
+                hit.request_area.y + hit.request_area.height
+            );
+            assert_eq!(hit.response_area.y, hit.pane_separator.y + 1);
+
+            let buf = terminal.backend().buffer();
+            let sep_row: String = (hit.pane_separator.x..hit.pane_separator.x + hit.pane_separator.width)
+                .map(|x| buf[(x, hit.pane_separator.y)].symbol())
+                .collect();
+            assert!(sep_row.contains("═══"), "expected grab handle in: {sep_row}");
+            let idle_cell = &buf[(hit.pane_separator.x, hit.pane_separator.y)];
+            assert_eq!(idle_cell.fg, palette.pane_separator.fg.unwrap_or(Color::Reset));
+
+            // Start drag on separator and verify highlight style.
+            app.handle_mouse(
+                mouse_click(hit.pane_separator.x + 2, hit.pane_separator.y),
+                &hit,
+            );
+            assert!(app.is_dragging_separator());
+
+            terminal
+                .draw(|frame| {
+                    hit = draw(frame, app);
+                })
+                .unwrap();
+            let drag_cell = &terminal.backend().buffer()[(hit.pane_separator.x, hit.pane_separator.y)];
+            assert_eq!(
+                drag_cell.fg,
+                palette.pane_separator_dragging.fg.unwrap_or(Color::Reset)
+            );
+            if let Some(bg) = palette.pane_separator_dragging.bg {
+                assert_eq!(drag_cell.bg, bg);
+            }
+
+            // Release drag.
+            app.handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Left),
+                    column: hit.pane_separator.x + 2,
+                    row: hit.pane_separator.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &hit,
+            );
+            assert!(!app.is_dragging_separator());
+        };
+
+        assert_theme_separator(&mut app, Theme::Default);
+
+        // Switch to Norton theme.
+        app.set_theme(Theme::Norton);
+        assert_eq!(app.theme(), Theme::Norton);
+        assert_theme_separator(&mut app, Theme::Norton);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pane_separator_drag_preserves_proportion_across_resize_and_tiny_terminals() {
+        let (mut app, dir) = app();
+        let initial_focus = app.focus();
+        let initial_req_tab = app.request_tab();
+        let initial_resp_tab = app.response_tab();
+
+        let (_, hit) = render_with_hit(&app, 110, 26);
+        // Default split is ~42% for Request.
+        assert!(hit.request_area.height < hit.response_area.height);
+
+        // Drag separator down to ~70% of split_container.
+        let target_row = hit.split_container.y + (hit.split_container.height * 7) / 10;
+        app.handle_mouse(
+            mouse_click(hit.pane_separator.x + 1, hit.pane_separator.y),
+            &hit,
+        );
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: hit.pane_separator.x + 1,
+                row: target_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hit,
+        );
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: hit.pane_separator.x + 1,
+                row: target_row,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hit,
+        );
+
+        // No click leakage to adjacent panes.
+        assert_eq!(app.focus(), initial_focus);
+        assert_eq!(app.request_tab(), initial_req_tab);
+        assert_eq!(app.response_tab(), initial_resp_tab);
+
+        let (_, hit_26) = render_with_hit(&app, 110, 26);
+        assert!(
+            hit_26.request_area.height > hit_26.response_area.height,
+            "expected larger request pane after dragging down: req={}, resp={}",
+            hit_26.request_area.height,
+            hit_26.response_area.height
+        );
+
+        // Resize terminal taller: proportion (~70%) is preserved.
+        let (_, hit_40) = render_with_hit(&app, 110, 40);
+        assert!(
+            hit_40.request_area.height > hit_40.response_area.height,
+            "expected proportion preserved on resize: req={}, resp={}",
+            hit_40.request_area.height,
+            hit_40.response_area.height
+        );
+        let ratio_40 = hit_40.request_area.height as f32
+            / (hit_40.request_area.height + hit_40.response_area.height) as f32;
+        assert!((ratio_40 - app.request_split_ratio()).abs() < 0.05);
+
+        // Tiny terminals render cleanly without panicking or collapsing either pane to 0.
+        for h in [10u16, 8, 7] {
+            let (_, tiny_hit) = render_with_hit(&app, 60, h);
+            assert!(
+                tiny_hit.request_area.height >= 1 && tiny_hit.response_area.height >= 1,
+                "height {h}: req={}, resp={}",
+                tiny_hit.request_area.height,
+                tiny_hit.response_area.height
+            );
+        }
+        // Even at height 6 (only 1 row left in split_container), rendering never panics.
+        let _ = render_with_hit(&app, 60, 6);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn separator_drag_updates_scrollbar_visibility_and_both_drags_remain_mutually_exclusive() {
+        let dir = std::env::temp_dir().join(format!(
+            "yap-ui-sep-and-sb-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let store = Store::at(&dir);
+        let mut col = Collection::new("demo");
+        let mut req = RequestDef::new("medium", "POST", "https://example.com");
+        // 8 lines: fits in the initial ~42% Request pane at height 32, but overflows
+        // once the separator is dragged upward to shrink the Request pane!
+        req.body = Some(crate::model::Body {
+            lang: BodyLang::Text,
+            content: (0..8)
+                .map(|i| format!("line-{i:02}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        });
+        col.requests.push(req);
+        store.save_collection(&col).unwrap();
+
+        let mut app = App::load(&store, None).unwrap();
+        app.enter_dir("demo");
+        app.set_request_tab(RequestTab::Body);
+
+        let sync_draw = |app: &mut App| -> HitMap {
+            let (_, hit) = render_with_hit(app, 110, 32);
+            app.sync_scroll_bounds(hit.request_max_scroll, hit.response_max_scroll);
+            app.sync_body_editor_viewport(
+                hit.body_editor_scroll,
+                hit.body_editor_inner.height as usize,
+            );
+            hit
+        };
+
+        // Initially at ~42% split, 10 lines fit -> no Request scrollbar.
+        let hit_initial = sync_draw(&mut app);
+        assert_eq!(hit_initial.request_scrollbar, None);
+
+        // Drag separator upward to shrink Request pane to minimum height.
+        app.handle_mouse(
+            mouse_click(hit_initial.pane_separator.x + 2, hit_initial.pane_separator.y),
+            &hit_initial,
+        );
+        assert!(app.is_dragging_separator());
+        assert_eq!(app.active_scrollbar_drag(), None);
+        app.handle_mouse(
+            mouse_drag(hit_initial.pane_separator.x + 2, hit_initial.split_container.y + 4),
+            &hit_initial,
+        );
+        app.handle_mouse(
+            mouse_up(hit_initial.pane_separator.x + 2, hit_initial.split_container.y + 4),
+            &hit_initial,
+        );
+        assert!(!app.is_dragging_separator());
+
+        // Now Request pane is smaller -> scrollbar appears!
+        let hit_shrunk = sync_draw(&mut app);
+        let sb = hit_shrunk
+            .request_scrollbar
+            .expect("shrunk Request pane should now show a vertical scrollbar");
+        assert!(sb.max_scroll > 0);
+
+        // Drag the newly appeared scrollbar down (never triggering separator drag).
+        app.handle_mouse(mouse_click(sb.track.x, sb.track.y), &hit_shrunk);
+        assert_eq!(app.active_scrollbar_drag(), Some(ScrollbarTarget::RequestView));
+        assert!(!app.is_dragging_separator());
+        app.handle_mouse(mouse_drag(sb.track.x, sb.track.y + sb.track.height - 1), &hit_shrunk);
+        app.handle_mouse(mouse_up(sb.track.x, sb.track.y + sb.track.height - 1), &hit_shrunk);
+        assert_eq!(app.active_scrollbar_drag(), None);
+        assert!(app.request_scroll() > 0);
 
         std::fs::remove_dir_all(&dir).ok();
     }

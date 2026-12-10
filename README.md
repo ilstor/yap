@@ -123,6 +123,10 @@ The TUI uses a Postman-style layout with both **keyboard** and **mouse** support
 - Click any pane to focus it; scroll wheel scrolls whichever pane is under the cursor.
   In the response **Body** tab, click the `▾` / `▸` gutter marker of a JSON object or
   array to fold or unfold that section (folded sections show their item count).
+- Drag the vertical scrollbar thumb (or click the track) on overflowing Request, inline
+  editor (`Body`/`Pre`/`Post`/`Global`), and Response panes to scroll smoothly.
+- Drag the horizontal `═══` separator between the Request and Response panes to resize
+  them proportionally.
 - Click `[◂]` / `[▸ collections]` to collapse or expand the sidebar (even while editing).
 - Click folders (or `..`) to navigate directories, or click any request to select it.
 - Click the method badge to open the HTTP method picker, click the URL to edit with cursor
