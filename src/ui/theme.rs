@@ -137,6 +137,9 @@ pub struct ThemePalette {
     pub secret_badge: Style,
     pub line_num_active: Style,
     pub line_num_inactive: Style,
+    pub scrollbar_track: Style,
+    pub scrollbar_thumb: Style,
+    pub scrollbar_thumb_active: Style,
 
     method_get: Color,
     method_post: Color,
@@ -256,6 +259,9 @@ impl ThemePalette {
             secret_badge: Style::new().fg(Color::Yellow),
             line_num_active: Style::new().fg(Color::Yellow),
             line_num_inactive: Style::new().fg(Color::DarkGray),
+            scrollbar_track: Style::new().fg(Color::DarkGray),
+            scrollbar_thumb: Style::new().fg(Color::Cyan),
+            scrollbar_thumb_active: Style::new().fg(Color::Yellow),
 
             method_get: Color::Green,
             method_post: Color::Yellow,
@@ -369,6 +375,9 @@ impl ThemePalette {
             secret_badge: Style::new().fg(Color::Yellow),
             line_num_active: Style::new().fg(Color::Yellow),
             line_num_inactive: Style::new().fg(Color::Cyan),
+            scrollbar_track: Style::new().fg(Color::Cyan).bg(Color::Blue),
+            scrollbar_thumb: Style::new().fg(Color::LightCyan).bg(Color::Blue),
+            scrollbar_thumb_active: Style::new().fg(Color::Yellow).bg(Color::Blue),
 
             method_get: Color::LightGreen,
             method_post: Color::Yellow,
@@ -483,6 +492,9 @@ impl ThemePalette {
             secret_badge: Style::new().fg(Color::Yellow),
             line_num_active: Style::new().fg(Color::Yellow),
             line_num_inactive: Style::new().fg(Color::Cyan),
+            scrollbar_track: Style::new().fg(Color::Gray).bg(Color::Blue),
+            scrollbar_thumb: Style::new().fg(Color::White).bg(Color::Blue),
+            scrollbar_thumb_active: Style::new().fg(Color::Yellow).bg(Color::Blue),
 
             method_get: Color::LightGreen,
             method_post: Color::Yellow,
@@ -594,6 +606,9 @@ impl ThemePalette {
             secret_badge: Style::new().fg(ORANGE),
             line_num_active: Style::new().fg(BRIGHT),
             line_num_inactive: Style::new().fg(DIM),
+            scrollbar_track: Style::new().fg(DIM).bg(BG),
+            scrollbar_thumb: Style::new().fg(AMBER).bg(BG),
+            scrollbar_thumb_active: Style::new().fg(BRIGHT).bg(BG),
 
             method_get: BRIGHT,
             method_post: AMBER,
@@ -710,6 +725,9 @@ impl ThemePalette {
             secret_badge: Style::new().fg(ORANGE),
             line_num_active: Style::new().fg(YELLOW),
             line_num_inactive: Style::new().fg(COMMENT),
+            scrollbar_track: Style::new().fg(COMMENT).bg(BG),
+            scrollbar_thumb: Style::new().fg(PURPLE).bg(BG),
+            scrollbar_thumb_active: Style::new().fg(YELLOW).bg(BG),
 
             method_get: GREEN,
             method_post: ORANGE,

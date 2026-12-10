@@ -5,8 +5,9 @@ use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use super::app::{
     AddKind, AddModalHitMap, AddStep, App, CollapsibleHit, EditMode, Entry, EnvModalHitMap,
-    HitMap, METHODS, MethodModalHitMap, Pane, RequestTab, ResponseTab, RowKind, TextTarget,
-    ThemeModalHitMap, clamp_editor_scroll, line_number_gutter_width,
+    HitMap, METHODS, MethodModalHitMap, Pane, RequestTab, ResponseTab, RowKind, ScrollbarHit,
+    ScrollbarTarget, TextTarget, ThemeModalHitMap, clamp_editor_scroll, compute_scrollbar_hit,
+    line_number_gutter_width,
 };
 use super::theme::{Theme, ThemePalette};
 use crate::fmt;
@@ -617,10 +618,35 @@ fn draw_request(
         let [editor_area, hint_area] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
         let editor_height = editor_area.height as usize;
-        let effective_scroll = clamp_editor_scroll(*scroll, *row, lines.len(), editor_height);
+        let effective_scroll = if app.body_editor_follow_cursor() {
+            clamp_editor_scroll(*scroll, *row, lines.len(), editor_height)
+        } else {
+            let max_scroll = lines.len().saturating_sub(editor_height.max(1));
+            (*scroll).min(max_scroll)
+        };
+        let scrollbar = if editor_area.width >= 2 {
+            let track = Rect {
+                x: editor_area.x + editor_area.width - 1,
+                y: editor_area.y,
+                width: 1,
+                height: editor_area.height,
+            };
+            compute_scrollbar_hit(track, effective_scroll, lines.len(), editor_height)
+        } else {
+            None
+        };
+        let text_area = if scrollbar.is_some() {
+            Rect {
+                width: editor_area.width - 1,
+                ..editor_area
+            }
+        } else {
+            editor_area
+        };
         let num_width = line_number_gutter_width(lines.len()).saturating_sub(3);
-        hit.body_editor_inner = editor_area;
+        hit.body_editor_inner = text_area;
         hit.body_editor_scroll = effective_scroll;
+        hit.body_editor_scrollbar = scrollbar;
         let rendered_lines: Vec<Line<'static>> = lines
             .iter()
             .enumerate()
@@ -643,8 +669,16 @@ fn draw_request(
             .collect();
         frame.render_widget(
             Paragraph::new(rendered_lines).scroll((effective_scroll as u16, 0)),
-            editor_area,
+            text_area,
         );
+        if let Some(sb) = scrollbar {
+            draw_scrollbar(
+                frame,
+                sb,
+                app.active_scrollbar_drag() == Some(ScrollbarTarget::RequestEdit),
+                palette,
+            );
+        }
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(badge, palette.edit_badge),
@@ -702,23 +736,60 @@ fn draw_request(
     };
 
     let content_height = content_area.height as usize;
-    let total_lines = wrapped_line_count(&lines, content_area.width);
+    let initial_total = wrapped_line_count(&lines, content_area.width);
+    let has_scrollbar =
+        initial_total > content_height && content_area.width >= 2 && content_height >= 1;
+    let text_area = if has_scrollbar {
+        Rect {
+            width: content_area.width - 1,
+            ..content_area
+        }
+    } else {
+        content_area
+    };
+    let total_lines = if has_scrollbar {
+        wrapped_line_count(&lines, text_area.width)
+    } else {
+        initial_total
+    };
     let max_scroll = total_lines.saturating_sub(content_height) as u16;
     let scroll = match auto_scroll_row {
-        Some(row) => row.saturating_sub(content_height.saturating_sub(1)) as u16,
-        None => app.request_scroll().min(max_scroll),
+        Some(row) if app.request_follow_cursor() => {
+            row.saturating_sub(content_height.saturating_sub(1)) as u16
+        }
+        _ => app.request_scroll().min(max_scroll),
+    };
+    let scrollbar = if has_scrollbar {
+        let track = Rect {
+            x: content_area.x + content_area.width - 1,
+            y: content_area.y,
+            width: 1,
+            height: content_area.height,
+        };
+        compute_scrollbar_hit(track, scroll as usize, total_lines, content_height)
+    } else {
+        None
     };
 
-    hit.request_inner = content_area;
+    hit.request_inner = text_area;
     hit.request_scroll_offset = scroll as usize;
     hit.request_max_scroll = max_scroll;
+    hit.request_scrollbar = scrollbar;
 
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .scroll((scroll, 0)),
-        content_area,
+        text_area,
     );
+    if let Some(sb) = scrollbar {
+        draw_scrollbar(
+            frame,
+            sb,
+            app.active_scrollbar_drag() == Some(ScrollbarTarget::RequestView),
+            palette,
+        );
+    }
 
     if let (Some(prompt_area), EditMode::Kv { row, value, cursor }) =
         (kv_prompt_area, app.edit_mode())
@@ -1204,8 +1275,11 @@ fn draw_response(
     let block = Block::bordered()
         .title(Line::from(title_spans))
         .border_style(border_style);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
 
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut toggle_lines: Vec<(usize, Vec<usize>)> = Vec::new();
     if record.final_url != record.url {
         lines.push(
             Line::from(format!("→ redirected to {}", record.final_url)).style(palette.muted),
@@ -1233,7 +1307,7 @@ fn draw_response(
                     // gutter marker that `handle_mouse` turns into a fold toggle.
                     // Rows are pre-flattened on the worker thread — this loop only
                     // wraps them and records gutter hit areas.
-                    let inner_width = area.width.saturating_sub(2);
+                    let inner_width = inner.width;
                     let mut visual_row = wrapped_line_count(&lines, inner_width);
                     for row in rows {
                         let mut spans = vec![];
@@ -1250,6 +1324,7 @@ fn draw_response(
                         let line = Line::from(spans);
                         let height = wrapped_line_count(std::slice::from_ref(&line), inner_width);
                         if let Some((path, _)) = &row.toggle {
+                            toggle_lines.push((lines.len(), path.clone()));
                             hit.response_collapsible.push(CollapsibleHit {
                                 start: visual_row,
                                 height,
@@ -1321,19 +1396,99 @@ fn draw_response(
         }
     }
 
-    let inner_height = area.height.saturating_sub(2) as usize;
-    let inner_width = area.width.saturating_sub(2);
-    let total_lines = wrapped_line_count(&lines, inner_width);
+    let inner_height = inner.height as usize;
+    let inner_width = inner.width;
+    let initial_total = wrapped_line_count(&lines, inner_width);
+    let has_scrollbar =
+        initial_total > inner_height && inner_width >= 2 && inner_height >= 1;
+    let text_area = if has_scrollbar {
+        Rect {
+            width: inner.width - 1,
+            ..inner
+        }
+    } else {
+        inner
+    };
+    if has_scrollbar && !toggle_lines.is_empty() {
+        hit.response_collapsible.clear();
+        let mut visual_row = 0usize;
+        let mut toggle_iter = toggle_lines.into_iter().peekable();
+        for (idx, line) in lines.iter().enumerate() {
+            let h = wrapped_line_count(std::slice::from_ref(line), text_area.width);
+            if let Some((t_idx, _)) = toggle_iter.peek()
+                && *t_idx == idx
+            {
+                let (_, path) = toggle_iter.next().unwrap();
+                hit.response_collapsible.push(CollapsibleHit {
+                    start: visual_row,
+                    height: h,
+                    path,
+                });
+            }
+            visual_row += h;
+        }
+    }
+    let total_lines = if has_scrollbar {
+        wrapped_line_count(&lines, text_area.width)
+    } else {
+        initial_total
+    };
     let max_scroll = total_lines.saturating_sub(inner_height) as u16;
     let scroll = app.scroll().min(max_scroll);
+    let scrollbar = if has_scrollbar {
+        let track = Rect {
+            x: inner.x + inner.width - 1,
+            y: inner.y,
+            width: 1,
+            height: inner.height,
+        };
+        compute_scrollbar_hit(track, scroll as usize, total_lines, inner_height)
+    } else {
+        None
+    };
     hit.response_max_scroll = max_scroll;
+    hit.response_scrollbar = scrollbar;
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .scroll((scroll, 0))
-            .block(block),
-        area,
+            .scroll((scroll, 0)),
+        text_area,
     );
+    if let Some(sb) = scrollbar {
+        draw_scrollbar(
+            frame,
+            sb,
+            app.active_scrollbar_drag() == Some(ScrollbarTarget::ResponseView),
+            palette,
+        );
+    }
+}
+
+fn draw_scrollbar(
+    frame: &mut Frame,
+    sb: ScrollbarHit,
+    active: bool,
+    palette: &ThemePalette,
+) {
+    let buf = frame.buffer_mut();
+    let thumb_style = if active {
+        palette.scrollbar_thumb_active
+    } else {
+        palette.scrollbar_thumb
+    };
+    let thumb_end = sb.thumb_start.saturating_add(sb.thumb_len);
+    for rel_y in 0..sb.track.height {
+        let y = sb.track.y + rel_y;
+        let is_thumb = rel_y >= sb.thumb_start && rel_y < thumb_end;
+        let (symbol, style) = if is_thumb {
+            ("█", thumb_style)
+        } else {
+            ("│", palette.scrollbar_track)
+        };
+        if let Some(cell) = buf.cell_mut((sb.track.x, y)) {
+            cell.set_symbol(symbol).set_style(style);
+        }
+    }
 }
 
 fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
@@ -3541,6 +3696,245 @@ mod tests {
             app.edit_mode(),
             EditMode::Body { row, col: 3, .. } if *row == scrolled_top + 1
         ));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn mouse_drag(col: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn mouse_up(col: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn scrollbars_hide_when_fitting_and_render_and_drag_in_request_edit_and_response_panes() {
+        let dir = std::env::temp_dir().join(format!("yap-ui-scrollbars-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(&dir);
+        let mut col = Collection::new("demo");
+
+        // Request 1: short content that fits without scrollbars.
+        let mut short_req = RequestDef::new("short", "GET", "https://example.com/short");
+        short_req.headers = vec![crate::model::Header {
+            name: "Accept".into(),
+            value: "application/json".into(),
+        }];
+        short_req.body = Some(crate::model::Body {
+            lang: BodyLang::Text,
+            content: "short body".into(),
+        });
+        col.requests.push(short_req);
+
+        // Request 2: long headers and long body that overflow in view and edit modes.
+        let mut long_req = RequestDef::new("long", "POST", "https://example.com/long");
+        long_req.headers = (0..40)
+            .map(|i| crate::model::Header {
+                name: format!("X-Header-{i:02}"),
+                value: format!("value-{i:02}"),
+            })
+            .collect();
+        long_req.body = Some(crate::model::Body {
+            lang: BodyLang::Text,
+            content: (0..80)
+                .map(|i| format!("body-line-{i:02} content"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        });
+        col.requests.push(long_req);
+        store.save_collection(&col).unwrap();
+
+        let mut app = App::load(&store, None).unwrap();
+        app.enter_dir("demo");
+
+        let sync_draw = |app: &mut App| -> (String, HitMap) {
+            let (screen, hit) = render_with_hit(app, 110, 26);
+            app.sync_scroll_bounds(hit.request_max_scroll, hit.response_max_scroll);
+            app.sync_body_editor_viewport(
+                hit.body_editor_scroll,
+                hit.body_editor_inner.height as usize,
+            );
+            (screen, hit)
+        };
+
+        // 1. Short request: no scrollbars in Request view, Edit mode, or empty Response.
+        let (_, hit_short) = sync_draw(&mut app);
+        assert_eq!(hit_short.request_scrollbar, None);
+        assert_eq!(hit_short.response_scrollbar, None);
+        app.handle_key(KeyCode::Char('b'), KeyModifiers::NONE);
+        let (_, hit_short_edit) = sync_draw(&mut app);
+        assert_eq!(hit_short_edit.body_editor_scrollbar, None);
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+        // 2. Long request: focus List, switch to `long`, and check Request view mode (Headers & Body).
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.focus(), Pane::List);
+        app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        if app.selected_entry().map(|e| e.request.name.as_str()) != Some("long") {
+            app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        }
+        assert_eq!(app.selected_entry().unwrap().request.name, "long");
+        app.set_request_tab(RequestTab::Headers);
+        while app.focus() != Pane::Request {
+            app.handle_key(KeyCode::Tab, KeyModifiers::NONE);
+        }
+        let (_, hit_hdrs) = sync_draw(&mut app);
+        let hdr_sb = hit_hdrs
+            .request_scrollbar
+            .expect("long headers should show scrollbar");
+        assert_eq!(
+            hit_hdrs.request_inner.width + 1,
+            hit_hdrs.request_area.width.saturating_sub(2)
+        );
+        // Track-click on Headers scrollbar must scroll without changing header_cursor or opening KV edit.
+        let initial_cursor = app.header_cursor();
+        app.handle_mouse(
+            mouse_click(hdr_sb.track.x, hdr_sb.track.y + hdr_sb.track.height - 1),
+            &hit_hdrs,
+        );
+        app.handle_mouse(
+            mouse_up(hdr_sb.track.x, hdr_sb.track.y + hdr_sb.track.height - 1),
+            &hit_hdrs,
+        );
+        let (_, hit_hdrs_scrolled) = sync_draw(&mut app);
+        assert!(hit_hdrs_scrolled.request_scroll_offset > 0);
+        assert_eq!(app.header_cursor(), initial_cursor);
+        assert_eq!(app.edit_mode(), &EditMode::None);
+
+        // Switch to Body tab in view mode and test thumb-drag + horizontal drift + mouse-up.
+        app.set_request_tab(RequestTab::Body);
+        let (screen_body, hit_body) = sync_draw(&mut app);
+        let body_sb = hit_body
+            .request_scrollbar
+            .expect("long body should show scrollbar");
+        assert!(
+            screen_body.contains('█') && screen_body.contains('│'),
+            "expected scrollbar thumb and track glyphs in Body view"
+        );
+        // Clicking scrollbar must NOT enter EditMode::Body.
+        app.handle_mouse(mouse_click(body_sb.track.x, body_sb.track.y), &hit_body);
+        assert_eq!(app.edit_mode(), &EditMode::None);
+        // Drag thumb down with horizontal drift outside the track column.
+        app.handle_mouse(
+            mouse_drag(body_sb.track.x.saturating_sub(20), body_sb.track.y + 3),
+            &hit_body,
+        );
+        let dragged_view_scroll = app.request_scroll();
+        assert!(dragged_view_scroll > 0);
+        app.handle_mouse(
+            mouse_up(body_sb.track.x.saturating_sub(20), body_sb.track.y + 3),
+            &hit_body,
+        );
+        // Further drag after mouse-up does nothing.
+        app.handle_mouse(
+            mouse_drag(body_sb.track.x, body_sb.track.y + body_sb.track.height - 1),
+            &hit_body,
+        );
+        assert_eq!(app.request_scroll(), dragged_view_scroll);
+
+        // 3. Request edit mode (`EditMode::Body`): cursor starts at bottom (row 79).
+        app.handle_key(KeyCode::Char('b'), KeyModifiers::NONE);
+        let (_, hit_ed) = sync_draw(&mut app);
+        let ed_sb = hit_ed
+            .body_editor_scrollbar
+            .expect("long body editor should show scrollbar");
+        assert!(matches!(app.edit_mode(), EditMode::Body { row: 79, .. }));
+        assert!(hit_ed.body_editor_scroll > 0);
+
+        // Click track at the top to jump to top of file; cursor remains at row 79,
+        // and subsequent draws MUST NOT snap back to row 79!
+        app.handle_mouse(mouse_click(ed_sb.track.x, ed_sb.track.y), &hit_ed);
+        app.handle_mouse(mouse_up(ed_sb.track.x, ed_sb.track.y), &hit_ed);
+        let (_, hit_ed_top) = sync_draw(&mut app);
+        assert_eq!(hit_ed_top.body_editor_scroll, 0);
+        assert!(
+            matches!(app.edit_mode(), EditMode::Body { row: 79, .. }),
+            "clicking scrollbar must not move editor cursor or exit edit mode"
+        );
+        // Draw a second time to verify viewport stays detached and does not snap back.
+        let (_, hit_ed_top_2) = sync_draw(&mut app);
+        assert_eq!(hit_ed_top_2.body_editor_scroll, 0);
+
+        // Drag thumb partway down with horizontal drift and verify it stays there across draws.
+        let ed_sb_top = hit_ed_top_2.body_editor_scrollbar.unwrap();
+        app.handle_mouse(mouse_click(ed_sb_top.track.x, ed_sb_top.track.y), &hit_ed_top_2);
+        app.handle_mouse(
+            mouse_drag(ed_sb_top.track.x.saturating_sub(15), ed_sb_top.track.y + 2),
+            &hit_ed_top_2,
+        );
+        app.handle_mouse(
+            mouse_up(ed_sb_top.track.x.saturating_sub(15), ed_sb_top.track.y + 2),
+            &hit_ed_top_2,
+        );
+        let (_, hit_ed_mid) = sync_draw(&mut app);
+        assert!(hit_ed_mid.body_editor_scroll > 0);
+        assert!(hit_ed_mid.body_editor_scroll < ed_sb_top.max_scroll);
+        let (_, hit_ed_mid_2) = sync_draw(&mut app);
+        assert_eq!(hit_ed_mid_2.body_editor_scroll, hit_ed_mid.body_editor_scroll);
+
+        // Keyboard navigation re-engages cursor following and snaps back to cursor.
+        app.handle_key(KeyCode::Up, KeyModifiers::NONE);
+        let (_, hit_ed_key) = sync_draw(&mut app);
+        assert!(hit_ed_key.body_editor_scroll > hit_ed_mid.body_editor_scroll);
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+        // 4. Response view mode: collapsible JSON response with overflowing lines.
+        let items: Vec<serde_json::Value> = (0..50)
+            .map(|i| serde_json::json!({ "id": i, "label": format!("item-{i}") }))
+            .collect();
+        let json_body = serde_json::to_string(&serde_json::json!({ "items": items })).unwrap();
+        let resp_record = ResponseRecord {
+            timestamp: "2024-01-01T00:00:00Z".into(),
+            request_ref: "demo/long".into(),
+            method: "POST".into(),
+            url: "https://example.com/long".into(),
+            status: 200,
+            status_text: "OK".into(),
+            elapsed_ms: 12,
+            size_bytes: json_body.len() as u64,
+            headers: vec![("content-type".into(), "application/json".into())],
+            content_type: Some("application/json".into()),
+            body_kind: BodyKind::Text,
+            body: json_body,
+            final_url: "https://example.com/long".into(),
+        };
+        let cached = crate::ui::app::format_response_body(&resp_record);
+        app.finish_request_with_script_and_cache(resp_record, crate::script::ScriptOutcome::default(), cached);
+        app.set_theme(Theme::Norton);
+
+        let (resp_screen, hit_resp) = sync_draw(&mut app);
+        let resp_sb = hit_resp
+            .response_scrollbar
+            .expect("long JSON response should show scrollbar");
+        assert!(resp_screen.contains('█'));
+
+        // Grab thumb, drag down with horizontal drift, release, and verify no JSON fold toggled.
+        app.handle_mouse(
+            mouse_click(resp_sb.track.x, resp_sb.track.y + resp_sb.thumb_start),
+            &hit_resp,
+        );
+        app.handle_mouse(
+            mouse_drag(resp_sb.track.x.saturating_sub(10), resp_sb.track.y + 4),
+            &hit_resp,
+        );
+        app.handle_mouse(
+            mouse_up(resp_sb.track.x.saturating_sub(10), resp_sb.track.y + 4),
+            &hit_resp,
+        );
+        let (_, hit_resp_scrolled) = sync_draw(&mut app);
+        assert!(app.scroll() > 0);
+        assert_eq!(hit_resp_scrolled.response_collapsible.len(), hit_resp.response_collapsible.len());
 
         std::fs::remove_dir_all(&dir).ok();
     }

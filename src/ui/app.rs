@@ -293,6 +293,64 @@ pub enum AddStep {
     },
 }
 
+/// Which pane's vertical scrollbar is being interacted with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollbarTarget {
+    RequestView,
+    RequestEdit,
+    ResponseView,
+}
+
+/// Geometry and scroll bounds of a rendered vertical scrollbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScrollbarHit {
+    pub track: Rect,
+    pub thumb_start: u16,
+    pub thumb_len: u16,
+    pub max_scroll: usize,
+}
+
+/// Active mouse drag state for a vertical scrollbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScrollbarDrag {
+    target: ScrollbarTarget,
+    track: Rect,
+    thumb_len: u16,
+    max_scroll: usize,
+    grab_offset: u16,
+}
+
+/// Compute scrollbar geometry for `track`, returning `None` when content fits
+/// within `viewport_height` (`max_scroll == 0`) or `track` is empty.
+pub(crate) fn compute_scrollbar_hit(
+    track: Rect,
+    scroll: usize,
+    total_lines: usize,
+    viewport_height: usize,
+) -> Option<ScrollbarHit> {
+    let h = viewport_height.max(1);
+    let max_scroll = total_lines.saturating_sub(h);
+    if max_scroll == 0 || track.height == 0 || track.width == 0 {
+        return None;
+    }
+    let track_h = track.height as usize;
+    let max_thumb = track_h.saturating_sub(usize::from(track_h >= 2));
+    let thumb_len = ((h * track_h) / total_lines).max(1).min(max_thumb.max(1));
+    let travel = track_h.saturating_sub(thumb_len);
+    let clamped_scroll = scroll.min(max_scroll);
+    let thumb_start = if travel == 0 {
+        0
+    } else {
+        (clamped_scroll * travel + max_scroll / 2) / max_scroll
+    };
+    Some(ScrollbarHit {
+        track,
+        thumb_start: thumb_start as u16,
+        thumb_len: thumb_len as u16,
+        max_scroll,
+    })
+}
+
 /// Clickable screen regions recorded during the most recent frame draw so
 /// [`App::handle_mouse`] can hit-test without knowing layout geometry.
 #[derive(Debug, Clone, Default)]
@@ -312,12 +370,15 @@ pub struct HitMap {
     pub request_inner: Rect,
     pub request_scroll_offset: usize,
     pub request_max_scroll: u16,
+    pub request_scrollbar: Option<ScrollbarHit>,
     pub kv_edit_text: Rect,
     pub body_editor_inner: Rect,
     pub body_editor_scroll: usize,
+    pub body_editor_scrollbar: Option<ScrollbarHit>,
     pub request_tabs: Vec<(Rect, RequestTab)>,
     pub response_area: Rect,
     pub response_max_scroll: u16,
+    pub response_scrollbar: Option<ScrollbarHit>,
     pub response_tabs: Vec<(Rect, ResponseTab)>,
     pub response_collapsible: Vec<CollapsibleHit>,
     pub env_modal: Option<EnvModalHitMap>,
@@ -435,6 +496,7 @@ pub struct App {
     last_stored_tab: RequestTab,
     request_scroll: u16,
     request_max_scroll: Option<u16>,
+    request_follow_cursor: bool,
     header_cursor: usize,
     prepared: Option<Result<PreparedRequest, String>>,
 
@@ -442,6 +504,8 @@ pub struct App {
     last_edit_at: Option<Instant>,
     edit: EditMode,
     body_editor_height: usize,
+    body_editor_follow_cursor: bool,
+    scrollbar_drag: Option<ScrollbarDrag>,
     editor_requested: bool,
     mouse_capture: bool,
 
@@ -638,12 +702,15 @@ impl App {
             last_stored_tab: RequestTab::Headers,
             request_scroll: 0,
             request_max_scroll: None,
+            request_follow_cursor: true,
             header_cursor: 0,
             prepared: None,
             dirty: HashSet::new(),
             last_edit_at: None,
             edit: EditMode::None,
             body_editor_height: 0,
+            body_editor_follow_cursor: true,
+            scrollbar_drag: None,
             editor_requested: false,
             mouse_capture: true,
             response: None,
@@ -1833,6 +1900,7 @@ impl App {
         }
         self.request_tab = tab;
         self.request_scroll = 0;
+        self.request_follow_cursor = true;
         self.recompute_prepared();
     }
 
@@ -2064,6 +2132,18 @@ impl App {
         self.response_scroll
     }
 
+    pub fn request_follow_cursor(&self) -> bool {
+        self.request_follow_cursor
+    }
+
+    pub fn body_editor_follow_cursor(&self) -> bool {
+        self.body_editor_follow_cursor
+    }
+
+    pub fn active_scrollbar_drag(&self) -> Option<ScrollbarTarget> {
+        self.scrollbar_drag.map(|d| d.target)
+    }
+
     /// Keep scroll offsets clamped to the last rendered pane bounds so
     /// scrolling past the bottom never accumulates invisible overshoot.
     pub fn sync_scroll_bounds(&mut self, request_max: u16, response_max: u16) {
@@ -2117,6 +2197,7 @@ impl App {
                 } else {
                     self.header_cursor =
                         (self.header_cursor as isize + delta).clamp(0, (len - 1) as isize) as usize;
+                    self.request_follow_cursor = true;
                 }
             }
             RequestTab::Body
@@ -2358,6 +2439,7 @@ impl App {
         self.request_tab = tab;
         self.last_stored_tab = tab;
         self.focus = Pane::Request;
+        self.body_editor_follow_cursor = true;
         self.edit = EditMode::Body {
             target,
             lines,
@@ -3134,7 +3216,7 @@ impl App {
             return;
         }
 
-        // Scroll wheel scrolls whichever pane is under the cursor without requiring focus.
+        // Scroll wheel and active scrollbar drags operate before focus/click dispatch.
         match event.kind {
             MouseEventKind::ScrollUp => {
                 self.handle_mouse_scroll(col, row, -1, hit);
@@ -3142,6 +3224,14 @@ impl App {
             }
             MouseEventKind::ScrollDown => {
                 self.handle_mouse_scroll(col, row, 1, hit);
+                return;
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.scrollbar_drag.is_some() => {
+                self.update_scrollbar_drag(row);
+                return;
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.scrollbar_drag.is_some() => {
+                self.scrollbar_drag = None;
                 return;
             }
             MouseEventKind::Down(MouseButton::Left) => {}
@@ -3201,6 +3291,11 @@ impl App {
             return;
         }
 
+        // Scrollbar clicks/drags take priority over underlying editor or pane content clicks.
+        if self.handle_scrollbar_mouse_down(col, row, hit) {
+            return;
+        }
+
         // Clicking inside an active editor repositions the cursor; clicking outside exits cleanly.
         if !matches!(self.edit, EditMode::None) {
             let inside_active_editor = match &mut self.edit {
@@ -3247,6 +3342,7 @@ impl App {
                             *ed_row = target_row;
                             *ed_col = target_col.min(lines[target_row].chars().count());
                             *ed_scroll = hit.body_editor_scroll;
+                            self.body_editor_follow_cursor = true;
                             if hit.body_editor_inner.height > 0 {
                                 self.body_editor_height = hit.body_editor_inner.height as usize;
                             }
@@ -3356,6 +3452,7 @@ impl App {
                         if len == 0 && !has_auth && clicked_row == 0 {
                             self.start_add_for_current_tab();
                         } else if clicked_row < len {
+                            self.request_follow_cursor = true;
                             if was_focused && self.header_cursor == clicked_row {
                                 self.start_edit_for_current_tab();
                             } else {
@@ -3475,6 +3572,96 @@ impl App {
         }
     }
 
+    fn handle_scrollbar_mouse_down(&mut self, col: u16, row: u16, hit: &HitMap) -> bool {
+        if let Some(sb) = hit.body_editor_scrollbar
+            && rect_contains(sb.track, col, row)
+        {
+            self.start_scrollbar_drag(ScrollbarTarget::RequestEdit, sb, row);
+            return true;
+        }
+        if let Some(sb) = hit.request_scrollbar
+            && rect_contains(sb.track, col, row)
+        {
+            self.start_scrollbar_drag(ScrollbarTarget::RequestView, sb, row);
+            return true;
+        }
+        if let Some(sb) = hit.response_scrollbar
+            && rect_contains(sb.track, col, row)
+        {
+            self.start_scrollbar_drag(ScrollbarTarget::ResponseView, sb, row);
+            return true;
+        }
+        false
+    }
+
+    fn start_scrollbar_drag(&mut self, target: ScrollbarTarget, sb: ScrollbarHit, row: u16) {
+        let rel_row = row.saturating_sub(sb.track.y);
+        let thumb_end = sb.thumb_start.saturating_add(sb.thumb_len);
+        let grab_offset = if rel_row >= sb.thumb_start && rel_row < thumb_end {
+            // Grabbed inside thumb: preserve offset so dragging does not jump.
+            rel_row - sb.thumb_start
+        } else {
+            // Clicked on track above/below thumb: jump proportionally and allow dragging.
+            let track_h = sb.track.height as usize;
+            let thumb_len = sb.thumb_len as usize;
+            let travel = track_h.saturating_sub(thumb_len);
+            let desired_start = (rel_row as usize).saturating_sub(thumb_len / 2).min(travel);
+            let next_scroll = if travel == 0 {
+                0
+            } else {
+                (desired_start * sb.max_scroll + travel / 2) / travel
+            }
+            .min(sb.max_scroll);
+            self.apply_scrollbar_scroll(target, next_scroll);
+            (rel_row as usize).saturating_sub(desired_start) as u16
+        };
+        self.scrollbar_drag = Some(ScrollbarDrag {
+            target,
+            track: sb.track,
+            thumb_len: sb.thumb_len,
+            max_scroll: sb.max_scroll,
+            grab_offset,
+        });
+    }
+
+    fn update_scrollbar_drag(&mut self, row: u16) {
+        let Some(drag) = self.scrollbar_drag else {
+            return;
+        };
+        let track_h = drag.track.height as usize;
+        let travel = track_h.saturating_sub(drag.thumb_len as usize);
+        let next_scroll = if travel == 0 {
+            0
+        } else {
+            let rel_row = row as isize - drag.track.y as isize;
+            let desired_start = (rel_row - drag.grab_offset as isize).clamp(0, travel as isize) as usize;
+            (desired_start * drag.max_scroll + travel / 2) / travel
+        }
+        .min(drag.max_scroll);
+        self.apply_scrollbar_scroll(drag.target, next_scroll);
+    }
+
+    fn apply_scrollbar_scroll(&mut self, target: ScrollbarTarget, scroll: usize) {
+        match target {
+            ScrollbarTarget::RequestView => {
+                self.request_scroll = scroll.min(u16::MAX as usize) as u16;
+                self.request_follow_cursor = false;
+            }
+            ScrollbarTarget::RequestEdit => {
+                if let EditMode::Body {
+                    scroll: ed_scroll, ..
+                } = &mut self.edit
+                {
+                    *ed_scroll = scroll;
+                }
+                self.body_editor_follow_cursor = false;
+            }
+            ScrollbarTarget::ResponseView => {
+                self.response_scroll = scroll.min(u16::MAX as usize) as u16;
+            }
+        }
+    }
+
     fn handle_mouse_scroll(&mut self, col: u16, row: u16, dir: isize, hit: &HitMap) {
         if rect_contains(hit.request_area, col, row)
             && let EditMode::Body {
@@ -3502,6 +3689,7 @@ impl App {
                     as usize;
                 *ed_col = (*ed_col).min(lines[*ed_row].chars().count());
                 *ed_scroll = clamp_editor_scroll(next_scroll, *ed_row, lines.len(), height);
+                self.body_editor_follow_cursor = true;
             }
             return;
         }
@@ -3779,6 +3967,7 @@ impl App {
                     *scroll =
                         clamp_editor_scroll(*scroll, *row, lines.len(), self.body_editor_height);
                 }
+                self.body_editor_follow_cursor = true;
                 self.edit = mode;
             }
         }
@@ -5247,5 +5436,115 @@ DELETE {{host}}/{{api}}/users/9
         );
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn compute_scrollbar_hit_hides_when_fitting_and_scales_when_overflowing() {
+        let track = Rect::new(50, 2, 1, 10);
+        assert_eq!(compute_scrollbar_hit(track, 0, 10, 10), None);
+        assert_eq!(compute_scrollbar_hit(track, 0, 5, 10), None);
+
+        let top = compute_scrollbar_hit(track, 0, 50, 10).unwrap();
+        assert_eq!(top.track, track);
+        assert_eq!(top.max_scroll, 40);
+        assert_eq!(top.thumb_start, 0);
+        assert_eq!(top.thumb_len, 2);
+
+        let bottom = compute_scrollbar_hit(track, 40, 50, 10).unwrap();
+        assert_eq!(bottom.thumb_start + bottom.thumb_len, track.height);
+
+        // Even with minimal overflow (11 lines in 10-row viewport), thumb leaves 1 row of travel.
+        let minimal = compute_scrollbar_hit(track, 0, 11, 10).unwrap();
+        assert!(minimal.thumb_len < track.height);
+    }
+
+    #[test]
+    fn scrollbar_drag_preserves_grab_offset_supports_horizontal_drift_and_ends_on_mouse_up() {
+        let dir = std::env::temp_dir().join(format!("yap-app-sb-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(&dir);
+        let mut col = Collection::new("demo");
+        let mut req = RequestDef::new("long", "GET", "https://example.com");
+        req.body = Some(crate::model::Body {
+            lang: BodyLang::Text,
+            content: (0..60).map(|i| format!("line-{i}")).collect::<Vec<_>>().join("\n"),
+        });
+        col.requests.push(req);
+        store.save_collection(&col).unwrap();
+
+        let mut app = App::load(&store, None).unwrap();
+        app.enter_dir("demo");
+        app.set_request_tab(RequestTab::Body);
+
+        let sb = ScrollbarHit {
+            track: Rect::new(80, 5, 1, 10),
+            thumb_start: 0,
+            thumb_len: 2,
+            max_scroll: 40,
+        };
+        let mut hit = HitMap::default();
+        hit.request_scrollbar = Some(sb);
+        hit.request_area = Rect::new(30, 4, 52, 12);
+        hit.request_inner = Rect::new(31, 5, 49, 10);
+
+        // 1. Grab thumb at offset 1 (row = 6); scroll must not jump on mouse-down.
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 80,
+                row: 6,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hit,
+        );
+        assert_eq!(app.request_scroll(), 0);
+        assert_eq!(app.active_scrollbar_drag(), Some(ScrollbarTarget::RequestView));
+
+        // 2. Drag down by 4 rows while drifting horizontally outside track column (col = 10).
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 10,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hit,
+        );
+        assert_eq!(app.request_scroll(), 20);
+
+        // 3. Mouse up ends drag; subsequent drag does nothing.
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 10,
+                row: 10,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hit,
+        );
+        assert_eq!(app.active_scrollbar_drag(), None);
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 10,
+                row: 14,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hit,
+        );
+        assert_eq!(app.request_scroll(), 20);
+
+        // 4. Clicking on track below thumb jumps proportionally and allows continuing drag.
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 80,
+                row: 14,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hit,
+        );
+        assert_eq!(app.request_scroll(), 40);
+
+        fs::remove_dir_all(&dir).ok();
     }
 }
