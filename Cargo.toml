@@ -30,6 +30,7 @@ dirs = "6"
 owo-colors = "4"
 base64 = "0.22"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache"] }
+arboard = { version = "3", default-features = false }
 boa_engine = { version = "0.21", optional = true }
 
 [dev-dependencies]
