@@ -4,7 +4,9 @@ use ratatui::layout::Rect;
 
 use super::App;
 use super::hit_map::{MIN_PANE_HEIGHT, ScrollbarTarget};
-use super::types::{EditMode, Entry, Pane, RequestTab, RequestView, ResponseTab, Source};
+use super::types::{
+    EditMode, Entry, Pane, RequestTab, RequestView, ResponseTab, Source, line_number_gutter_width,
+};
 use crate::engine::{self, PreparedRequest};
 use crate::http_file::HttpEnv;
 use crate::model::{Body, BodyLang, Environment};
@@ -333,17 +335,26 @@ impl App {
         self.response_scroll = self.response_scroll.min(response_max);
     }
 
-    /// Record the last rendered body-editor viewport scroll and height so
+    /// Gutter width in columns for the active body editor, or `0` when not editing a body.
+    pub fn body_editor_gutter_width(&self) -> usize {
+        match &self.edit {
+            EditMode::Body { editor, .. } => line_number_gutter_width(editor.lines().len()),
+            _ => 0,
+        }
+    }
+
+    /// Record the last rendered body-editor viewport scroll and dimensions so
     /// keyboard navigation keeps the viewport stable until the cursor hits the
-    /// top or bottom edge.
-    pub fn sync_body_editor_viewport(&mut self, scroll: usize, height: usize) {
+    /// top or bottom edge, and horizontal scroll stays accurate.
+    pub fn sync_body_editor_viewport(&mut self, scroll: usize, height: usize, text_width: usize) {
         if height > 0 {
             self.body_editor_height = height;
-            if let EditMode::Body {
-                scroll: ed_scroll, ..
-            } = &mut self.edit
-            {
-                *ed_scroll = scroll;
+            self.body_editor_text_width = text_width;
+            if let EditMode::Body { editor, .. } = &mut self.edit {
+                editor.set_scroll_y(scroll);
+                if self.body_editor_follow_cursor {
+                    editor.sync_viewport(height, text_width);
+                }
             }
         }
     }

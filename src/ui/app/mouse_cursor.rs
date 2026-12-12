@@ -1,6 +1,9 @@
 use super::App;
 use super::hit_map::{HitMap, MouseCursor, ScrollbarDrag, ScrollbarHit, ScrollbarTarget, rect_contains};
-use super::types::{AddStep, EditMode, METHODS, Pane, RequestTab, ResponseTab, clamp_editor_scroll};
+use super::types::{
+    AddStep, EditMode, METHODS, Pane, RequestTab, ResponseTab, clamp_editor_scroll,
+    line_number_gutter_width,
+};
 use crate::model::Auth;
 use crate::ui::theme::Theme;
 
@@ -342,11 +345,8 @@ impl App {
                 self.request_follow_cursor = false;
             }
             ScrollbarTarget::RequestEdit => {
-                if let EditMode::Body {
-                    scroll: ed_scroll, ..
-                } = &mut self.edit
-                {
-                    *ed_scroll = scroll;
+                if let EditMode::Body { editor, .. } = &mut self.edit {
+                    editor.set_scroll_y(scroll);
                 }
                 self.body_editor_follow_cursor = false;
             }
@@ -358,31 +358,31 @@ impl App {
 
     pub(super) fn handle_mouse_scroll(&mut self, col: u16, row: u16, dir: isize, hit: &HitMap) {
         if rect_contains(hit.request_area, col, row)
-            && let EditMode::Body {
-                lines,
-                row: ed_row,
-                col: ed_col,
-                scroll: ed_scroll,
-                ..
-            } = &mut self.edit
+            && let EditMode::Body { editor, .. } = &mut self.edit
         {
-            if !lines.is_empty() {
+            let line_count = editor.lines().len();
+            if line_count > 0 {
                 let height = (hit.body_editor_inner.height as usize)
                     .max(self.body_editor_height)
                     .max(1);
                 if hit.body_editor_inner.height > 0 {
                     self.body_editor_height = hit.body_editor_inner.height as usize;
+                    let gutter = line_number_gutter_width(line_count);
+                    self.body_editor_text_width =
+                        (hit.body_editor_inner.width as usize).saturating_sub(gutter);
                 }
-                let max_scroll = lines.len().saturating_sub(height);
+                let max_scroll = line_count.saturating_sub(height);
                 let cur_scroll = hit.body_editor_scroll.min(max_scroll);
                 let next_scroll =
                     (cur_scroll as isize + dir * 3).clamp(0, max_scroll as isize) as usize;
                 let scroll_delta = next_scroll as isize - cur_scroll as isize;
                 let row_delta = if scroll_delta != 0 { scroll_delta } else { dir };
-                *ed_row = (*ed_row as isize + row_delta).clamp(0, (lines.len() - 1) as isize)
-                    as usize;
-                *ed_col = (*ed_col).min(lines[*ed_row].chars().count());
-                *ed_scroll = clamp_editor_scroll(next_scroll, *ed_row, lines.len(), height);
+                let next_row = (editor.row() as isize + row_delta)
+                    .clamp(0, (line_count - 1) as isize) as usize;
+                let next_col = editor.col();
+                editor.set_cursor(next_row, next_col);
+                let clamped_scroll = clamp_editor_scroll(next_scroll, next_row, line_count, height);
+                editor.set_scroll_y(clamped_scroll);
                 self.body_editor_follow_cursor = true;
             }
             return;

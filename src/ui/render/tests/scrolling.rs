@@ -72,9 +72,12 @@ fn body_editor_cursor_moves_across_viewport_before_scrolling_and_clicks_stay_put
     let sync_draw = |app: &mut App| -> HitMap {
         let (_, hit) = render_with_hit(app, 110, 24);
         app.sync_scroll_bounds(hit.request_max_scroll, hit.response_max_scroll);
+        let text_width =
+            (hit.body_editor_inner.width as usize).saturating_sub(app.body_editor_gutter_width());
         app.sync_body_editor_viewport(
             hit.body_editor_scroll,
             hit.body_editor_inner.height as usize,
+            text_width,
         );
         hit
     };
@@ -86,7 +89,10 @@ fn body_editor_cursor_moves_across_viewport_before_scrolling_and_clicks_stay_put
     assert!(height >= 4, "expected multi-line editor viewport, got {height}");
     let bottom_scroll = 80 - height;
     assert_eq!(hit.body_editor_scroll, bottom_scroll);
-    assert!(matches!(app.edit_mode(), EditMode::Body { row: 79, .. }));
+    assert!(matches!(
+        app.edit_mode(),
+        EditMode::Body { editor, .. } if editor.row() == 79
+    ));
 
     // Moving Up moves the cursor from bottom to top of the visible page
     // WITHOUT scrolling the viewport until it reaches the top line.
@@ -95,7 +101,7 @@ fn body_editor_cursor_moves_across_viewport_before_scrolling_and_clicks_stay_put
         let hit = sync_draw(&mut app);
         let expected_row = 79 - step;
         assert!(
-            matches!(app.edit_mode(), EditMode::Body { row, .. } if *row == expected_row),
+            matches!(app.edit_mode(), EditMode::Body { editor, .. } if editor.row() == expected_row),
             "step {step}: expected row {expected_row}"
         );
         assert_eq!(
@@ -111,7 +117,7 @@ fn body_editor_cursor_moves_across_viewport_before_scrolling_and_clicks_stay_put
     assert_eq!(hit.body_editor_scroll, bottom_scroll - 1);
     assert!(matches!(
         app.edit_mode(),
-        EditMode::Body { row, .. } if *row == bottom_scroll - 1
+        EditMode::Body { editor, .. } if editor.row() == bottom_scroll - 1
     ));
 
     // Moving Down moves cursor down across the page without scrolling until the bottom edge.
@@ -153,7 +159,7 @@ fn body_editor_cursor_moves_across_viewport_before_scrolling_and_clicks_stay_put
     );
     assert!(matches!(
         app.edit_mode(),
-        EditMode::Body { row, col: 4, .. } if *row == scrolled_top + 2
+        EditMode::Body { editor, .. } if editor.row() == scrolled_top + 2 && editor.col() == 4
     ));
 
     // PageDown moves forward by a full viewport page.
@@ -196,7 +202,7 @@ fn body_editor_cursor_moves_across_viewport_before_scrolling_and_clicks_stay_put
     );
     assert!(matches!(
         app.edit_mode(),
-        EditMode::Body { row, col: 3, .. } if *row == scrolled_top + 1
+        EditMode::Body { editor, .. } if editor.row() == scrolled_top + 1 && editor.col() == 3
     ));
 
     std::fs::remove_dir_all(&dir).ok();
@@ -244,9 +250,12 @@ fn scrollbars_hide_when_fitting_and_render_and_drag_in_request_edit_and_response
     let sync_draw = |app: &mut App| -> (String, HitMap) {
         let (screen, hit) = render_with_hit(app, 110, 26);
         app.sync_scroll_bounds(hit.request_max_scroll, hit.response_max_scroll);
+        let text_width =
+            (hit.body_editor_inner.width as usize).saturating_sub(app.body_editor_gutter_width());
         app.sync_body_editor_viewport(
             hit.body_editor_scroll,
             hit.body_editor_inner.height as usize,
+            text_width,
         );
         (screen, hit)
     };
@@ -294,7 +303,7 @@ fn scrollbars_hide_when_fitting_and_render_and_drag_in_request_edit_and_response
     let (_, hit_hdrs_scrolled) = sync_draw(&mut app);
     assert!(hit_hdrs_scrolled.request_scroll_offset > 0);
     assert_eq!(app.header_cursor(), initial_cursor);
-    assert_eq!(app.edit_mode(), &EditMode::None);
+    assert!(matches!(app.edit_mode(), EditMode::None));
 
     // Switch to Body tab in view mode and test thumb-drag + horizontal drift + mouse-up.
     app.set_request_tab(RequestTab::Body);
@@ -308,7 +317,7 @@ fn scrollbars_hide_when_fitting_and_render_and_drag_in_request_edit_and_response
     );
     // Clicking scrollbar must NOT enter EditMode::Body.
     app.handle_mouse(mouse_click(body_sb.track.x, body_sb.track.y), &hit_body);
-    assert_eq!(app.edit_mode(), &EditMode::None);
+    assert!(matches!(app.edit_mode(), EditMode::None));
     // Drag thumb down with horizontal drift outside the track column.
     app.handle_mouse(
         mouse_drag(body_sb.track.x.saturating_sub(20), body_sb.track.y + 3),
@@ -333,7 +342,10 @@ fn scrollbars_hide_when_fitting_and_render_and_drag_in_request_edit_and_response
     let ed_sb = hit_ed
         .body_editor_scrollbar
         .expect("long body editor should show scrollbar");
-    assert!(matches!(app.edit_mode(), EditMode::Body { row: 79, .. }));
+    assert!(matches!(
+        app.edit_mode(),
+        EditMode::Body { editor, .. } if editor.row() == 79
+    ));
     assert!(hit_ed.body_editor_scroll > 0);
 
     // Click track at the top to jump to top of file; cursor remains at row 79,
@@ -343,7 +355,7 @@ fn scrollbars_hide_when_fitting_and_render_and_drag_in_request_edit_and_response
     let (_, hit_ed_top) = sync_draw(&mut app);
     assert_eq!(hit_ed_top.body_editor_scroll, 0);
     assert!(
-        matches!(app.edit_mode(), EditMode::Body { row: 79, .. }),
+        matches!(app.edit_mode(), EditMode::Body { editor, .. } if editor.row() == 79),
         "clicking scrollbar must not move editor cursor or exit edit mode"
     );
     // Draw a second time to verify viewport stays detached and does not snap back.

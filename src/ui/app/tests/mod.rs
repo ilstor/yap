@@ -2,6 +2,7 @@ use super::*;
 use crate::model::{Collection, RequestDef};
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
+mod body_editor;
 mod editing;
 mod execution_and_settings;
 mod mouse_and_layout;

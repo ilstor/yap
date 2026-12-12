@@ -38,6 +38,7 @@ pub use types::{
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
+use super::clipboard::{Clipboard, SystemClipboard};
 use super::theme::Theme;
 use crate::engine::PreparedRequest;
 use crate::http_file::EnvEntry;
@@ -101,7 +102,9 @@ pub struct App {
     last_edit_at: Option<Instant>,
     edit: EditMode,
     body_editor_height: usize,
+    body_editor_text_width: usize,
     body_editor_follow_cursor: bool,
+    clipboard: Box<dyn Clipboard>,
     scrollbar_drag: Option<ScrollbarDrag>,
     editor_requested: bool,
     mouse_capture: bool,
@@ -280,7 +283,9 @@ impl App {
             last_edit_at: None,
             edit: EditMode::None,
             body_editor_height: 0,
+            body_editor_text_width: 0,
             body_editor_follow_cursor: true,
+            clipboard: Box::new(SystemClipboard::new()),
             scrollbar_drag: None,
             editor_requested: false,
             mouse_capture: true,
@@ -305,6 +310,11 @@ impl App {
         app.load_environment();
         app.rebuild_nav();
         Ok(app)
+    }
+
+    #[cfg(test)]
+    pub fn set_clipboard(&mut self, cb: Box<dyn Clipboard>) {
+        self.clipboard = cb;
     }
 
     /// Re-read `.http` files or JSON collections from disk while preserving

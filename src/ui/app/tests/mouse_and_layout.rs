@@ -287,7 +287,7 @@ use ratatui::layout::Rect;
         );
         assert_eq!(app.last_mouse_pos(), Some((30, 2)));
         assert_eq!(app.focus(), initial_focus);
-        assert_eq!(app.edit_mode(), &EditMode::None);
+        assert!(matches!(app.edit_mode(), EditMode::None));
         assert!(!app.is_dragging_separator());
         assert_eq!(app.mouse_cursor(&hit), MouseCursor::Pointer);
 

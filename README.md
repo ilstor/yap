@@ -105,7 +105,7 @@ The TUI uses a Postman-style layout with both **keyboard** and **mouse** support
 | `u` | Edit URL (including query parameters) inline with live variable validation |
 | `a` / `i` / `d` | Add / edit / delete a Header inline |
 | `Delete` | Delete selected request in Collections, or selected Header row |
-| `b` | Edit JSON request body inline |
+| `b` | Edit request body / scripts inline (syntax highlighting, indent guides, multi-cursor: `Shift+Arrows`/`Home`/`End`/`PgUp`/`PgDn` select, `Ctrl`/`Alt+←`/`→` word move, `Ctrl+A` select all, `Ctrl+C`/`X`/`V` clipboard, `Ctrl+G`/`Ctrl+U` next/prev match, `Ctrl+Z`/`Ctrl+Y`/`Ctrl+Shift+Z` undo/redo, `Tab`/`Shift+Tab` indent/dedent, `Esc` collapse cursors / apply) |
 | `Ctrl+E` | Edit request body in `$VISUAL` / `$EDITOR` |
 | `Ctrl+S` | Save edits back to the `.http` file (or JSON collection) |
 | `Ctrl+D` | Duplicate the selected request |
@@ -116,7 +116,7 @@ The TUI uses a Postman-style layout with both **keyboard** and **mouse** support
 | `R` | Reload workspace files from disk |
 | `M` | Toggle mouse capture on/off (turn off for native terminal text selection) |
 | `?` | Toggle full keybinding bar |
-| `q` / `Esc` / `Ctrl+C` | Quit (or cancel active modal/editor) |
+| `q` / `Esc` | Quit (or cancel active modal/editor) |
 
 ### Mouse support
 

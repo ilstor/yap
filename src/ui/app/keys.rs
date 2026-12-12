@@ -10,11 +10,6 @@ impl App {
     pub fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         if modifiers.contains(KeyModifiers::CONTROL) {
             match code {
-                KeyCode::Char('c' | 'C') => {
-                    self.flush_dirty_quietly();
-                    self.quit = true;
-                    return;
-                }
                 KeyCode::Char('b' | 'B') => {
                     self.toggle_sidebar();
                     return;

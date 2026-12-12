@@ -104,13 +104,14 @@ DELETE {{host}}/{{api}}/users/9
         );
         assert!(app.selected_entry().unwrap().request.query.is_empty());
 
-        // 5. Inline multi-line Body edit (`b`), Enter creates new line, Esc commits
+        // 5. Inline multi-line Body edit (`b`), Enter auto-indents after `{`, BackTab dedents, Esc commits
         app_handle(&mut app, KeyCode::Char('b'));
         assert!(matches!(app.edit_mode(), EditMode::Body { .. }));
         type_text(&mut app, "{");
         app_handle(&mut app, KeyCode::Enter);
-        type_text(&mut app, "  \"name\": \"Ada\"");
+        type_text(&mut app, "\"name\": \"Ada\"");
         app_handle(&mut app, KeyCode::Enter);
+        app_handle(&mut app, KeyCode::BackTab);
         type_text(&mut app, "}");
         app_handle(&mut app, KeyCode::Esc);
         let body = app.selected_entry().unwrap().request.body.as_ref().unwrap();
@@ -309,12 +310,17 @@ DELETE {{host}}/{{api}}/users/9
         app.handle_key(KeyCode::Enter, KeyModifiers::CONTROL);
         assert!(app.take_run_request().is_some());
 
-        // Tab in Body edit mode commits body and switches panes.
+        // Tab in Body edit mode indents (does NOT exit edit mode or switch panes); Esc applies & exits.
         app_handle(&mut app, KeyCode::Char('b'));
         assert!(matches!(app.edit_mode(), EditMode::Body { .. }));
         app_handle(&mut app, KeyCode::Tab);
+        assert!(matches!(
+            app.edit_mode(),
+            EditMode::Body { editor, .. } if editor.text().starts_with("  ")
+        ));
+        assert_eq!(app.focus(), Pane::Request);
+        app_handle(&mut app, KeyCode::Esc);
         assert!(matches!(app.edit_mode(), EditMode::None));
-        assert_eq!(app.focus(), Pane::Response);
     }
 
     #[test]

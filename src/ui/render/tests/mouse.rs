@@ -377,7 +377,7 @@ fn mouse_polish_save_button_editor_cursors_empty_states_and_modal_buttons() {
     );
     assert!(matches!(
         app.edit_mode(),
-        EditMode::Body { row: 1, col: 2, .. }
+        EditMode::Body { editor, .. } if editor.row() == 1 && editor.col() == 2
     ));
     // Scroll wheel inside body editor moves cursor up to row 0.
     app.handle_mouse(
@@ -388,7 +388,10 @@ fn mouse_polish_save_button_editor_cursors_empty_states_and_modal_buttons() {
         ),
         &hit_body,
     );
-    assert!(matches!(app.edit_mode(), EditMode::Body { row: 0, .. }));
+    assert!(matches!(
+        app.edit_mode(),
+        EditMode::Body { editor, .. } if editor.row() == 0
+    ));
     app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
 
     // 4. Environment Switcher modal footer buttons: secrets toggle, Apply, and Close.

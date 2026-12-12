@@ -1,7 +1,8 @@
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
 use super::App;
-use super::types::{EditMode, TextTarget, clamp_editor_scroll};
+use super::types::{AddStep, EditMode, TextTarget};
+use crate::ui::editor::BodyEditor;
 
 impl App {
     pub(super) fn handle_edit_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
@@ -79,143 +80,194 @@ impl App {
                     }
                 }
             }
-            EditMode::Body {
-                target,
-                lines,
-                row,
-                col,
-                scroll,
-            } => {
+            EditMode::Body { target, editor } => {
                 let target = *target;
-                if matches!(code, KeyCode::Char('s' | 'S'))
-                    && modifiers.contains(KeyModifiers::CONTROL)
-                {
-                    let content = lines.join("\n");
-                    self.request_scroll = (*scroll).min(u16::MAX as usize) as u16;
+                self.message = None;
+                let ctrl_only = modifiers.contains(KeyModifiers::CONTROL)
+                    && !modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META);
+
+                if ctrl_only && matches!(code, KeyCode::Char('s' | 'S')) {
+                    let content = editor.text();
+                    self.request_scroll = editor.scroll_y().min(u16::MAX as usize) as u16;
                     self.commit_text_edit(target, content, "body updated");
                     if target != TextTarget::Global {
                         self.save_selected();
                     }
                     return;
                 }
-                if has_non_text_modifier(modifiers)
-                    && !matches!(code, KeyCode::PageUp | KeyCode::PageDown)
-                {
+                if modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::META) {
                     self.edit = mode;
                     return;
                 }
-                match code {
-                    KeyCode::Esc => {
-                        let content = lines.join("\n");
-                        self.request_scroll = (*scroll).min(u16::MAX as usize) as u16;
-                        self.commit_text_edit(target, content, "body updated");
-                        return;
-                    }
-                    KeyCode::Enter => {
-                        let (left, right) = split_at_char(&lines[*row], *col);
-                        let tail = right.to_string();
-                        lines[*row] = left.to_string();
-                        *row += 1;
-                        lines.insert(*row, tail);
-                        *col = 0;
-                    }
-                    KeyCode::Backspace => {
-                        if *col > 0 {
-                            *col -= 1;
-                            remove_char_at(&mut lines[*row], *col);
-                        } else if *row > 0 {
-                            let current = lines.remove(*row);
-                            *row -= 1;
-                            *col = lines[*row].chars().count();
-                            lines[*row].push_str(&current);
+
+                let page_step = if self.body_editor_height > 0 {
+                    self.body_editor_height.saturating_sub(1).max(1)
+                } else {
+                    10
+                };
+                let extend = modifiers.contains(KeyModifiers::SHIFT);
+                let word_nav = modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+                if ctrl_only {
+                    handle_body_ctrl_key(self, editor, code, extend, page_step);
+                } else {
+                    match code {
+                        KeyCode::Esc => {
+                            if !editor.collapse_to_primary() {
+                                let content = editor.text();
+                                self.request_scroll =
+                                    editor.scroll_y().min(u16::MAX as usize) as u16;
+                                self.commit_text_edit(target, content, "body updated");
+                                return;
+                            }
                         }
-                    }
-                    KeyCode::Delete => {
-                        let len = lines[*row].chars().count();
-                        if *col < len {
-                            remove_char_at(&mut lines[*row], *col);
-                        } else if *row + 1 < lines.len() {
-                            let next = lines.remove(*row + 1);
-                            lines[*row].push_str(&next);
+                        KeyCode::Enter => editor.insert_newline(),
+                        KeyCode::Backspace => editor.backspace(),
+                        KeyCode::Delete => editor.delete(),
+                        KeyCode::Left if word_nav => editor.move_word_left(extend),
+                        KeyCode::Right if word_nav => editor.move_word_right(extend),
+                        KeyCode::Left => editor.move_left(extend),
+                        KeyCode::Right => editor.move_right(extend),
+                        KeyCode::Up => editor.move_up(extend),
+                        KeyCode::Down => editor.move_down(extend),
+                        KeyCode::PageUp => editor.page_up(page_step, extend),
+                        KeyCode::PageDown => editor.page_down(page_step, extend),
+                        KeyCode::Home => editor.move_home(extend),
+                        KeyCode::End => editor.move_end(extend),
+                        KeyCode::Tab if extend => editor.dedent(),
+                        KeyCode::Tab => editor.indent(),
+                        KeyCode::BackTab => editor.dedent(),
+                        KeyCode::Char(ch) if !has_non_text_modifier(modifiers) => {
+                            editor.insert_char(ch);
                         }
+                        _ => {}
                     }
-                    KeyCode::Left => {
-                        if *col > 0 {
-                            *col -= 1;
-                        } else if *row > 0 {
-                            *row -= 1;
-                            *col = lines[*row].chars().count();
-                        }
-                    }
-                    KeyCode::Right => {
-                        let len = lines[*row].chars().count();
-                        if *col < len {
-                            *col += 1;
-                        } else if *row + 1 < lines.len() {
-                            *row += 1;
-                            *col = 0;
-                        }
-                    }
-                    KeyCode::Up => {
-                        if *row > 0 {
-                            *row -= 1;
-                            *col = (*col).min(lines[*row].chars().count());
-                        }
-                    }
-                    KeyCode::Down => {
-                        if *row + 1 < lines.len() {
-                            *row += 1;
-                            *col = (*col).min(lines[*row].chars().count());
-                        }
-                    }
-                    KeyCode::PageUp => {
-                        let step = if self.body_editor_height > 0 {
-                            self.body_editor_height.saturating_sub(1).max(1)
-                        } else {
-                            10
-                        };
-                        *row = row.saturating_sub(step);
-                        *col = (*col).min(lines[*row].chars().count());
-                        *scroll = scroll.saturating_sub(step);
-                    }
-                    KeyCode::PageDown => {
-                        let step = if self.body_editor_height > 0 {
-                            self.body_editor_height.saturating_sub(1).max(1)
-                        } else {
-                            10
-                        };
-                        *row = (*row + step).min(lines.len().saturating_sub(1));
-                        *col = (*col).min(lines[*row].chars().count());
-                        *scroll = scroll.saturating_add(step);
-                    }
-                    KeyCode::Home => *col = 0,
-                    KeyCode::End => *col = lines[*row].chars().count(),
-                    KeyCode::Tab | KeyCode::BackTab => {
-                        let content = lines.join("\n");
-                        self.request_scroll = (*scroll).min(u16::MAX as usize) as u16;
-                        self.commit_text_edit(target, content, "body updated");
-                        if code == KeyCode::Tab {
-                            self.next_focus();
-                        } else {
-                            self.prev_focus();
-                        }
-                        return;
-                    }
-                    KeyCode::Char(ch) if !has_non_text_modifier(modifiers) => {
-                        insert_char_at(&mut lines[*row], *col, ch);
-                        *col += 1;
-                    }
-                    _ => {}
                 }
-                if self.body_editor_height > 0 {
-                    *scroll =
-                        clamp_editor_scroll(*scroll, *row, lines.len(), self.body_editor_height);
+
+                if self.body_editor_height > 0 || self.body_editor_text_width > 0 {
+                    editor.sync_viewport(self.body_editor_height, self.body_editor_text_width);
                 }
                 self.body_editor_follow_cursor = true;
                 self.edit = mode;
             }
         }
     }
+
+    /// Handle terminal bracketed paste across the body editor and single-line inputs.
+    pub fn handle_paste(&mut self, text: &str) {
+        if self.method_picker_open || self.env_picker_open || self.theme_picker_open {
+            return;
+        }
+        if let Some(AddStep::Input { value, cursor, .. }) = &mut self.add_dialog {
+            let clean = sanitize_single_line_paste(text);
+            insert_str_at(value, *cursor, &clean);
+            *cursor += clean.chars().count();
+            return;
+        }
+        if self.add_dialog.is_some() {
+            return;
+        }
+        match &mut self.edit {
+            EditMode::Body { editor, .. } => {
+                self.message = None;
+                editor.paste(text);
+                if self.body_editor_height > 0 || self.body_editor_text_width > 0 {
+                    editor.sync_viewport(self.body_editor_height, self.body_editor_text_width);
+                }
+                self.body_editor_follow_cursor = true;
+                return;
+            }
+            EditMode::Url { value, cursor } | EditMode::Kv { value, cursor, .. } => {
+                let clean = sanitize_single_line_paste(text);
+                insert_str_at(value, *cursor, &clean);
+                *cursor += clean.chars().count();
+                return;
+            }
+            EditMode::None => {}
+        }
+        if self.filtering {
+            let clean = sanitize_single_line_paste(text);
+            self.filter.push_str(&clean);
+            self.rebuild_nav();
+        }
+    }
+}
+
+fn handle_body_ctrl_key(
+    app: &mut App,
+    editor: &mut BodyEditor,
+    code: KeyCode,
+    extend: bool,
+    page_step: usize,
+) {
+    match code {
+        KeyCode::Char('a' | 'A') => editor.select_all(),
+        KeyCode::Char('c' | 'C') => {
+            let multi = editor.selection_count() > 1 && editor.has_selection();
+            let count = editor.selections().iter().filter(|s| !s.is_empty()).count();
+            if let Some(text) = editor.copy_text() {
+                match app.clipboard.set_text(&text) {
+                    Ok(()) if multi => app.note(&format!("copied {count} selections")),
+                    Ok(()) => app.note("copied"),
+                    Err(err) => app.note(&format!("copy failed: {err}")),
+                }
+            } else {
+                app.note("nothing to copy");
+            }
+        }
+        KeyCode::Char('x' | 'X') => {
+            let multi = editor.selection_count() > 1 && editor.has_selection();
+            let count = editor.selections().iter().filter(|s| !s.is_empty()).count();
+            if let Some(text) = editor.cut_text() {
+                match app.clipboard.set_text(&text) {
+                    Ok(()) if multi => app.note(&format!("cut {count} selections")),
+                    Ok(()) => app.note("cut"),
+                    Err(err) => app.note(&format!("cut failed: {err}")),
+                }
+            } else {
+                app.note("nothing to cut");
+            }
+        }
+        KeyCode::Char('v' | 'V') => match app.clipboard.get_text() {
+            Ok(text) => editor.paste(&text),
+            Err(err) => app.note(&format!("paste failed: {err}")),
+        },
+        KeyCode::Char('g' | 'G') => match editor.select_next_occurrence() {
+            Some(count) => app.note(&format!("{count} selected")),
+            None => app.note("no more matches"),
+        },
+        KeyCode::Char('u' | 'U') => {
+            editor.unselect_last_occurrence();
+        }
+        KeyCode::Char('z' | 'Z') => {
+            if extend {
+                editor.redo();
+            } else {
+                editor.undo();
+            }
+        }
+        KeyCode::Char('y' | 'Y') => {
+            editor.redo();
+        }
+        KeyCode::Left => editor.move_word_left(extend),
+        KeyCode::Right => editor.move_word_right(extend),
+        KeyCode::Home => editor.move_home(extend),
+        KeyCode::End => editor.move_end(extend),
+        KeyCode::PageUp => editor.page_up(page_step, extend),
+        KeyCode::PageDown => editor.page_down(page_step, extend),
+        _ => {}
+    }
+}
+
+fn sanitize_single_line_paste(text: &str) -> String {
+    text.trim_end_matches(['\r', '\n'])
+        .replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+}
+
+fn insert_str_at(s: &mut String, char_idx: usize, text: &str) {
+    let byte_idx = char_to_byte_idx(s, char_idx);
+    s.insert_str(byte_idx, text);
 }
 
 fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
@@ -236,11 +288,6 @@ fn remove_char_at(s: &mut String, char_idx: usize) -> Option<char> {
     } else {
         None
     }
-}
-
-fn split_at_char(s: &str, char_idx: usize) -> (&str, &str) {
-    let byte_idx = char_to_byte_idx(s, char_idx);
-    s.split_at(byte_idx)
 }
 
 /// Modifiers that should never be treated as plain text input or bare-key

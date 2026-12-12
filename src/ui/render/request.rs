@@ -5,15 +5,17 @@ use super::super::app::{
     App, EditMode, HitMap, Pane, RequestTab, ScrollbarTarget, TextTarget, clamp_editor_scroll,
     compute_scrollbar_hit, line_number_gutter_width,
 };
+use super::super::highlight::{
+    EditorLineOverlay, SyntaxLang, block_state_before_row, compute_indent_guides,
+    detect_body_lang, style_editor_line,
+};
 use super::super::theme::ThemePalette;
 use super::request_tabs::{
     render_request_body, render_request_global, render_request_headers, render_request_resolved,
     render_request_script,
 };
-use super::widgets::{
-    cursor_spans, draw_scrollbar, focused, highlight_template_spans, panel, wrapped_line_count,
-};
-use crate::model::Auth;
+use super::widgets::{cursor_spans, draw_scrollbar, focused, panel, wrapped_line_count};
+use crate::model::{Auth, BodyLang};
 
 pub(super) fn draw_request(
     frame: &mut Frame,
@@ -119,14 +121,7 @@ pub(super) fn draw_request(
     let env = app.effective_env();
 
     // Inline multi-line Body / Pre / Post / Global editor mode.
-    if let EditMode::Body {
-        target,
-        lines,
-        row,
-        col,
-        scroll,
-    } = app.edit_mode()
-    {
+    if let EditMode::Body { target, editor } = app.edit_mode() {
         let badge = match target {
             TextTarget::Body => " EDIT BODY ",
             TextTarget::Pre => " EDIT PRE ",
@@ -135,12 +130,13 @@ pub(super) fn draw_request(
         };
         let [editor_area, hint_area] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+        let lines = editor.lines();
         let editor_height = editor_area.height as usize;
         let effective_scroll = if app.body_editor_follow_cursor() {
-            clamp_editor_scroll(*scroll, *row, lines.len(), editor_height)
+            clamp_editor_scroll(editor.scroll_y(), editor.row(), lines.len(), editor_height)
         } else {
             let max_scroll = lines.len().saturating_sub(editor_height.max(1));
-            (*scroll).min(max_scroll)
+            editor.scroll_y().min(max_scroll)
         };
         let scrollbar = if editor_area.width >= 2 {
             let track = Rect {
@@ -161,34 +157,121 @@ pub(super) fn draw_request(
         } else {
             editor_area
         };
-        let num_width = line_number_gutter_width(lines.len()).saturating_sub(3);
+        let gutter_width = line_number_gutter_width(lines.len());
+        let num_width = gutter_width.saturating_sub(3);
+        let text_width = (text_area.width as usize).saturating_sub(gutter_width);
+        let effective_scroll_x = if app.body_editor_follow_cursor() && text_width > 0 {
+            let mut sx = editor.scroll_x();
+            let col = editor.col();
+            if col < sx {
+                sx = col;
+            } else if col >= sx + text_width {
+                sx = col + 1 - text_width;
+            }
+            sx
+        } else {
+            editor.scroll_x()
+        };
+
         hit.body_editor_inner = text_area;
         hit.body_editor_scroll = effective_scroll;
         hit.body_editor_scrollbar = scrollbar;
-        let rendered_lines: Vec<Line<'static>> = lines
-            .iter()
-            .enumerate()
-            .map(|(i, text)| {
-                let mut spans = vec![Span::styled(
-                    format!("{:>width$} │ ", i + 1, width = num_width),
-                    if i == *row {
-                        palette.line_num_active
-                    } else {
-                        palette.line_num_inactive
-                    },
-                )];
-                if i == *row {
-                    spans.extend(cursor_spans(text, *col, env, palette));
+
+        let lang = match target {
+            TextTarget::Body => {
+                let content_type = entry
+                    .request
+                    .headers
+                    .iter()
+                    .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+                    .map(|h| h.value.as_str());
+                let body_lang = entry.request.body.as_ref().map_or(BodyLang::Text, |b| b.lang);
+                detect_body_lang(body_lang, content_type, lines)
+            }
+            TextTarget::Pre | TextTarget::Post => SyntaxLang::Js,
+            TextTarget::Global => SyntaxLang::Global,
+        };
+        let guide_info = compute_indent_guides(lines, Some((editor.row(), editor.col())));
+        let vis_start = effective_scroll;
+        let vis_end = (effective_scroll + editor_height.max(1)).min(lines.len());
+        let mut block_state = block_state_before_row(lines, lang, vis_start);
+
+        let primary_idx = editor.primary_index();
+        let primary_sel = editor.primary_selection();
+        let selections = editor.selections();
+
+        let mut rendered_lines: Vec<Line<'static>> = Vec::with_capacity(vis_end - vis_start);
+        for row_idx in vis_start..vis_end {
+            let line_str = &lines[row_idx];
+            let line_len = line_str.chars().count();
+            let has_cursor_on_row = selections.iter().any(|s| s.head.row == row_idx);
+            let mut spans = vec![Span::styled(
+                format!("{:>width$} │ ", row_idx + 1, width = num_width),
+                if has_cursor_on_row {
+                    palette.line_num_active
                 } else {
-                    spans.extend(highlight_template_spans(text, env, palette));
+                    palette.line_num_inactive
+                },
+            )];
+
+            let mut sel_ranges: Vec<(usize, usize)> = Vec::new();
+            let mut sec_cols: Vec<usize> = Vec::new();
+            for (idx, sel) in selections.iter().enumerate() {
+                if idx != primary_idx && sel.head.row == row_idx {
+                    sec_cols.push(sel.head.col);
                 }
-                Line::from(spans)
-            })
-            .collect();
-        frame.render_widget(
-            Paragraph::new(rendered_lines).scroll((effective_scroll as u16, 0)),
-            text_area,
-        );
+                if !sel.is_empty() {
+                    let (start, end) = sel.range();
+                    if row_idx >= start.row && row_idx <= end.row {
+                        let (s, e) = if start.row == end.row {
+                            (start.col, end.col)
+                        } else if row_idx == start.row {
+                            (start.col, line_len + 1)
+                        } else if row_idx < end.row {
+                            (0, line_len + 1)
+                        } else {
+                            (0, end.col)
+                        };
+                        if s < e {
+                            sel_ranges.push((s, e));
+                        }
+                    }
+                }
+            }
+
+            let cursor_col = (primary_sel.head.row == row_idx).then_some(primary_sel.head.col);
+            let guides_for_line = guide_info.guide_columns_for_line(lines, row_idx);
+            let mut bracket_cols: Vec<usize> = Vec::new();
+            if let Some((b1, b2)) = guide_info.matching_brackets {
+                if b1.0 == row_idx {
+                    bracket_cols.push(b1.1);
+                }
+                if b2.0 == row_idx && b2 != b1 {
+                    bracket_cols.push(b2.1);
+                }
+            }
+
+            let overlay = EditorLineOverlay {
+                selections: &sel_ranges,
+                cursor_col,
+                secondary_cursors: &sec_cols,
+                indent_guides: &guides_for_line,
+                matching_brackets: &bracket_cols,
+                scroll_x: effective_scroll_x,
+                width: text_width,
+            };
+            spans.extend(style_editor_line(
+                line_str,
+                lang,
+                &mut block_state,
+                env,
+                palette,
+                &overlay,
+            ));
+            rendered_lines.push(Line::from(spans));
+        }
+
+        frame.render_widget(Paragraph::new(rendered_lines), text_area);
         if let Some(sb) = scrollbar {
             draw_scrollbar(
                 frame,
@@ -201,12 +284,20 @@ pub(super) fn draw_request(
             Paragraph::new(Line::from(vec![
                 Span::styled(badge, palette.edit_badge),
                 Span::raw(" "),
+                Span::styled("^C", palette.key_hint),
+                Span::raw(" copy  "),
+                Span::styled("^X", palette.key_hint),
+                Span::raw(" cut  "),
+                Span::styled("^V", palette.key_hint),
+                Span::raw(" paste  "),
+                Span::styled("^G", palette.key_hint),
+                Span::raw(" match  "),
+                Span::styled("^Z", palette.key_hint),
+                Span::raw(" undo  "),
                 Span::styled("Esc", palette.key_hint),
                 Span::raw(" apply  "),
-                Span::styled("Ctrl+S", palette.key_hint),
-                Span::raw(" apply & save  "),
-                Span::styled("Tab", palette.key_hint),
-                Span::raw(" next pane"),
+                Span::styled("^S", palette.key_hint),
+                Span::raw(" save"),
             ])),
             hint_area,
         );

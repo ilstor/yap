@@ -2,6 +2,7 @@ use super::App;
 use super::types::{EditMode, Entry, METHODS, Pane, RequestTab, Source, TextTarget, clamp_editor_scroll};
 use crate::model::{Body, BodyLang, Header};
 use crate::script;
+use crate::ui::editor::BodyEditor;
 
 impl App {
     // ---- editing & saving --------------------------------------------------
@@ -236,13 +237,11 @@ impl App {
         self.last_stored_tab = tab;
         self.focus = Pane::Request;
         self.body_editor_follow_cursor = true;
-        self.edit = EditMode::Body {
-            target,
-            lines,
-            row,
-            col,
-            scroll,
-        };
+        let mut editor = BodyEditor::from_lines(lines, row, col, scroll);
+        if self.body_editor_height > 0 || self.body_editor_text_width > 0 {
+            editor.sync_viewport(self.body_editor_height, self.body_editor_text_width);
+        }
+        self.edit = EditMode::Body { target, editor };
         self.message = None;
     }
 
@@ -372,14 +371,9 @@ impl App {
                 }
                 true
             }
-            EditMode::Body {
-                target,
-                lines,
-                scroll,
-                ..
-            } => {
-                self.request_scroll = scroll.min(u16::MAX as usize) as u16;
-                self.commit_text_edit(target, lines.join("\n"), "body updated");
+            EditMode::Body { target, editor } => {
+                self.request_scroll = editor.scroll_y().min(u16::MAX as usize) as u16;
+                self.commit_text_edit(target, editor.text(), "body updated");
                 true
             }
         }

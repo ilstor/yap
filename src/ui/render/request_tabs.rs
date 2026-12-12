@@ -1,10 +1,11 @@
 use ratatui::prelude::*;
 
 use super::super::app::{App, Entry};
+use super::super::highlight::{BlockState, SyntaxLang, detect_body_lang, highlight_line};
 use super::super::theme::ThemePalette;
-use super::widgets::{highlight_template_spans, render_kv_rows};
+use super::widgets::render_kv_rows;
 use crate::fmt;
-use crate::model::{Auth, AuthLocation, Environment};
+use crate::model::{Auth, AuthLocation, BodyLang, Environment};
 use crate::script;
 
 pub(super) fn render_request_headers(
@@ -76,12 +77,28 @@ pub(super) fn render_request_body(
             Some(Ok(content)) => {
                 const MAX_PREVIEW_LINES: usize = 2_000;
                 let mut iter = content.lines();
-                for line in iter.by_ref().take(MAX_PREVIEW_LINES) {
-                    if bf.resolve_variables {
-                        lines.push(Line::from(highlight_template_spans(line, env, palette)));
-                    } else {
-                        lines.push(Line::from(line.to_string()));
-                    }
+                let preview: Vec<String> = iter
+                    .by_ref()
+                    .take(MAX_PREVIEW_LINES)
+                    .map(str::to_string)
+                    .collect();
+                let content_type = entry
+                    .request
+                    .headers
+                    .iter()
+                    .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+                    .map(|h| h.value.as_str());
+                let lang = detect_body_lang(BodyLang::Text, content_type, &preview);
+                let mut block_state = BlockState::Normal;
+                let env_opt = bf.resolve_variables.then_some(env);
+                for line in &preview {
+                    lines.push(Line::from(highlight_line(
+                        line,
+                        lang,
+                        &mut block_state,
+                        env_opt,
+                        palette,
+                    )));
                 }
                 let remaining = iter.count();
                 if remaining > 0 {
@@ -113,9 +130,26 @@ pub(super) fn render_request_body(
         .and_then(|v| serde_json::to_string_pretty(&v).ok())
         .unwrap_or_else(|| body.content.clone());
 
+    let content_type = entry
+        .request
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+        .map(|h| h.value.as_str());
+    let sample: Vec<String> = formatted.lines().take(8).map(str::to_string).collect();
+    let lang = detect_body_lang(body.lang, content_type, &sample);
+    let mut block_state = BlockState::Normal;
     formatted
         .lines()
-        .map(|line| Line::from(highlight_template_spans(line, env, palette)))
+        .map(|line| {
+            Line::from(highlight_line(
+                line,
+                lang,
+                &mut block_state,
+                Some(env),
+                palette,
+            ))
+        })
         .collect()
 }
 
@@ -136,8 +170,15 @@ pub(super) fn render_request_script(
         }
         match script::extract_script_source(raw, base_dir) {
             Ok(code) => {
+                let mut block_state = BlockState::Normal;
                 for l in code.lines() {
-                    lines.push(Line::from(l.to_string()));
+                    lines.push(Line::from(highlight_line(
+                        l,
+                        SyntaxLang::Js,
+                        &mut block_state,
+                        None,
+                        palette,
+                    )));
                 }
             }
             Err(err) => {
@@ -161,12 +202,17 @@ pub(super) fn render_request_global(app: &App, palette: &ThemePalette) -> Vec<Li
     } else {
         if !vars.is_empty() {
             lines.push(Line::from("file @variables").style(palette.muted));
+            let env = app.effective_env();
+            let mut block_state = BlockState::Normal;
             for (k, v) in &vars {
-                lines.push(Line::from(vec![
-                    Span::styled(format!("@{k}"), palette.kv_key),
-                    Span::styled(" = ", palette.muted),
-                    Span::raw(v.clone()),
-                ]));
+                let line_text = format!("@{k} = {v}");
+                lines.push(Line::from(highlight_line(
+                    &line_text,
+                    SyntaxLang::Global,
+                    &mut block_state,
+                    Some(env),
+                    palette,
+                )));
             }
         }
         if !scripts.is_empty() {
@@ -181,8 +227,15 @@ pub(super) fn render_request_global(app: &App, palette: &ThemePalette) -> Vec<Li
             for raw in &scripts {
                 match script::extract_script_source(raw, base_dir) {
                     Ok(code) => {
+                        let mut block_state = BlockState::Normal;
                         for l in code.lines() {
-                            lines.push(Line::from(l.to_string()));
+                            lines.push(Line::from(highlight_line(
+                                l,
+                                SyntaxLang::Global,
+                                &mut block_state,
+                                None,
+                                palette,
+                            )));
                         }
                     }
                     Err(err) => lines.push(Line::from(err).style(palette.error)),

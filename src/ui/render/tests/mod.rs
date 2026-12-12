@@ -1,5 +1,6 @@
 mod basic;
 mod chrome_and_modals;
+mod highlighting;
 mod mouse;
 mod scrolling;
 mod separator_and_cursor;

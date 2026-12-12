@@ -274,10 +274,14 @@ use ratatui::layout::Rect;
             }
         );
 
-        // Previewing another theme in the picker without confirming does not overwrite the saved theme on Ctrl+C.
+        // Previewing another theme in the picker without confirming does not overwrite the saved theme on `q` quit,
+        // and Ctrl+C never quits.
         app.open_theme_picker();
         app.handle_key(KeyCode::Down, KeyModifiers::NONE);
         app.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!app.quit);
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('q'), KeyModifiers::NONE);
         assert!(app.quit);
         assert_eq!(app.dir_settings().theme.as_deref(), Some("dracula"));
 

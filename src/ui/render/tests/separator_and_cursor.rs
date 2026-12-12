@@ -191,9 +191,12 @@ fn separator_drag_updates_scrollbar_visibility_and_both_drags_remain_mutually_ex
     let sync_draw = |app: &mut App| -> HitMap {
         let (_, hit) = render_with_hit(app, 110, 32);
         app.sync_scroll_bounds(hit.request_max_scroll, hit.response_max_scroll);
+        let text_width =
+            (hit.body_editor_inner.width as usize).saturating_sub(app.body_editor_gutter_width());
         app.sync_body_editor_viewport(
             hit.body_editor_scroll,
             hit.body_editor_inner.height as usize,
+            text_width,
         );
         hit
     };
@@ -281,9 +284,12 @@ fn mouse_cursor_reacts_to_hover_targets_and_keyboard_edit_mode_transitions() {
     let sync_draw = |app: &mut App| -> HitMap {
         let (_, hit) = render_with_hit(app, 110, 32);
         app.sync_scroll_bounds(hit.request_max_scroll, hit.response_max_scroll);
+        let text_width =
+            (hit.body_editor_inner.width as usize).saturating_sub(app.body_editor_gutter_width());
         app.sync_body_editor_viewport(
             hit.body_editor_scroll,
             hit.body_editor_inner.height as usize,
+            text_width,
         );
         hit
     };

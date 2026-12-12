@@ -23,8 +23,9 @@ use std::time::Duration;
 use anyhow::Result;
 use ratatui::crossterm::ExecutableCommand;
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 
@@ -98,6 +99,7 @@ fn install_cursor_panic_hook() {
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let _ = reset_mouse_cursor();
+            let _ = std::io::stdout().execute(DisableBracketedPaste);
             let _ = std::io::stdout().execute(DisableMouseCapture);
             prev_hook(info);
         }));
@@ -139,15 +141,17 @@ pub fn run(store: &Store, options: UiOptions) -> Result<DirSettings> {
     };
     install_cursor_panic_hook();
     let keyboard_enhanced = enable_keyboard_enhancement();
+    let _ = std::io::stdout().execute(EnableBracketedPaste);
     if app.mouse_capture() {
         let _ = std::io::stdout().execute(EnableMouseCapture);
     }
     let result = event_loop(&mut terminal, &mut app, keyboard_enhanced, debug_log);
-    // whatever happened above, pointer cursor, keyboard enhancement, mouse capture and terminal go back to normal
+    // whatever happened above, pointer cursor, keyboard enhancement, bracketed paste, mouse capture and terminal go back to normal
     let _ = reset_mouse_cursor();
     if keyboard_enhanced {
         let _ = std::io::stdout().execute(PopKeyboardEnhancementFlags);
     }
+    let _ = std::io::stdout().execute(DisableBracketedPaste);
     let _ = std::io::stdout().execute(DisableMouseCapture);
     ratatui::restore();
     result?;
@@ -185,9 +189,12 @@ fn event_loop(
             hit_map = render::draw(frame, app);
         })?;
         app.sync_scroll_bounds(hit_map.request_max_scroll, hit_map.response_max_scroll);
+        let gutter = app.body_editor_gutter_width();
+        let text_width = (hit_map.body_editor_inner.width as usize).saturating_sub(gutter);
         app.sync_body_editor_viewport(
             hit_map.body_editor_scroll,
             hit_map.body_editor_inner.height as usize,
+            text_width,
         );
         let desired_cursor = if mouse_enabled {
             app.mouse_cursor(&hit_map)
@@ -299,6 +306,7 @@ fn event_loop(
             if keyboard_enhanced {
                 let _ = std::io::stdout().execute(PopKeyboardEnhancementFlags);
             }
+            let _ = std::io::stdout().execute(DisableBracketedPaste);
             if mouse_enabled {
                 let _ = std::io::stdout().execute(DisableMouseCapture);
             }
@@ -309,6 +317,7 @@ fn event_loop(
                 let _ = std::io::stdout()
                     .execute(PushKeyboardEnhancementFlags(KEYBOARD_ENHANCEMENT_FLAGS));
             }
+            let _ = std::io::stdout().execute(EnableBracketedPaste);
             if app.mouse_capture() {
                 let _ = std::io::stdout().execute(EnableMouseCapture);
             }
@@ -328,6 +337,9 @@ fn event_loop(
                 }
                 Event::Mouse(mouse) => {
                     app.handle_mouse(mouse, &hit_map);
+                }
+                Event::Paste(text) => {
+                    app.handle_paste(&text);
                 }
                 _ => {}
             }

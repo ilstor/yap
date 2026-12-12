@@ -229,27 +229,31 @@ impl App {
                         false
                     }
                 }
-                EditMode::Body {
-                    lines,
-                    row: ed_row,
-                    col: ed_col,
-                    scroll: ed_scroll,
-                    ..
-                } => {
+                EditMode::Body { editor, .. } => {
                     if rect_contains(hit.request_area, col, row) {
-                        if rect_contains(hit.body_editor_inner, col, row) && !lines.is_empty() {
+                        if rect_contains(hit.body_editor_inner, col, row)
+                            && !editor.lines().is_empty()
+                        {
+                            let line_count = editor.lines().len();
                             let target_row = (hit.body_editor_scroll
                                 + (row - hit.body_editor_inner.y) as usize)
-                                .min(lines.len() - 1);
-                            let gutter = line_number_gutter_width(lines.len()) as u16;
+                                .min(line_count - 1);
+                            let gutter = line_number_gutter_width(line_count) as u16;
                             let text_x = hit.body_editor_inner.x.saturating_add(gutter);
-                            let target_col = col.saturating_sub(text_x) as usize;
-                            *ed_row = target_row;
-                            *ed_col = target_col.min(lines[target_row].chars().count());
-                            *ed_scroll = hit.body_editor_scroll;
+                            let target_col =
+                                editor.scroll_x() + (col.saturating_sub(text_x) as usize);
+                            editor.set_cursor(target_row, target_col);
+                            editor.set_scroll_y(hit.body_editor_scroll);
                             self.body_editor_follow_cursor = true;
                             if hit.body_editor_inner.height > 0 {
                                 self.body_editor_height = hit.body_editor_inner.height as usize;
+                                self.body_editor_text_width =
+                                    (hit.body_editor_inner.width as usize)
+                                        .saturating_sub(gutter as usize);
+                                editor.sync_viewport(
+                                    self.body_editor_height,
+                                    self.body_editor_text_width,
+                                );
                             }
                         }
                         true
@@ -263,15 +267,9 @@ impl App {
                 return;
             }
             let mode = std::mem::replace(&mut self.edit, EditMode::None);
-            if let EditMode::Body {
-                target,
-                lines,
-                scroll,
-                ..
-            } = mode
-            {
-                self.request_scroll = scroll.min(u16::MAX as usize) as u16;
-                self.commit_text_edit(target, lines.join("\n"), "body updated");
+            if let EditMode::Body { target, editor } = mode {
+                self.request_scroll = editor.scroll_y().min(u16::MAX as usize) as u16;
+                self.commit_text_edit(target, editor.text(), "body updated");
             }
         }
 

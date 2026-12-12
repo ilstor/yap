@@ -7,6 +7,7 @@ use crate::fmt;
 use crate::http_file::BodyFile;
 use crate::model::{Environment, RequestDef, ResponseRecord};
 use crate::store::Store;
+use crate::ui::editor::BodyEditor;
 use crate::workspace::{TargetIndex, Workspace};
 
 /// The response body is shown from a window, not in full: a multi-megabyte
@@ -105,7 +106,7 @@ pub enum TextTarget {
 }
 
 /// Active inline editing mode inside the TUI.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum EditMode {
     None,
     Url {
@@ -119,10 +120,7 @@ pub enum EditMode {
     },
     Body {
         target: TextTarget,
-        lines: Vec<String>,
-        row: usize,
-        col: usize,
-        scroll: usize,
+        editor: BodyEditor,
     },
 }
 

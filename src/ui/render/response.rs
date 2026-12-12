@@ -197,7 +197,17 @@ pub(super) fn draw_response(
                         };
                         spans.push(Span::styled(marker, marker_style));
                         for seg in &row.segs {
-                            let style = if seg.muted { palette.muted } else { palette.base };
+                            let style = match seg.kind {
+                                fmt::JsonSegKind::Default => palette.base,
+                                fmt::JsonSegKind::Key => palette.syn_key,
+                                fmt::JsonSegKind::String => palette.syn_string,
+                                fmt::JsonSegKind::Number => palette.syn_number,
+                                fmt::JsonSegKind::Bool | fmt::JsonSegKind::Null => {
+                                    palette.syn_bool_null
+                                }
+                                fmt::JsonSegKind::Punct => palette.syn_punct,
+                                fmt::JsonSegKind::Muted => palette.muted,
+                            };
                             spans.push(Span::styled(seg.text.clone(), style));
                         }
                         let line = Line::from(spans);
