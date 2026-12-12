@@ -85,6 +85,25 @@ impl ThemePalette {
                 .bg(Color::Red)
                 .add_modifier(Modifier::BOLD),
 
+            syn_key: Style::new().fg(Color::Cyan),
+            syn_string: Style::new().fg(Color::Green),
+            syn_number: Style::new().fg(Color::Yellow),
+            syn_bool_null: Style::new().fg(Color::Magenta),
+            syn_keyword: Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+            syn_comment: Style::new().fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
+            syn_punct: Style::new().fg(Color::Gray),
+            indent_guide: Style::new().fg(Color::DarkGray),
+            indent_guide_active: Style::new().fg(Color::Gray),
+            bracket_match: Style::new()
+                .fg(Color::White)
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+            selection: Style::new().fg(Color::White).bg(Color::DarkGray),
+            cursor_secondary: Style::new()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+
             key_hint: Style::new().fg(Color::Cyan),
             env_active: Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
             secret_badge: Style::new().fg(Color::Yellow),
@@ -202,6 +221,27 @@ impl ThemePalette {
             var_invalid: Style::new()
                 .fg(Color::White)
                 .bg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+
+            syn_key: Style::new().fg(Color::LightCyan),
+            syn_string: Style::new().fg(Color::LightGreen),
+            syn_number: Style::new().fg(Color::Yellow),
+            syn_bool_null: Style::new().fg(Color::LightMagenta),
+            syn_keyword: Style::new()
+                .fg(Color::LightYellow)
+                .add_modifier(Modifier::BOLD),
+            syn_comment: Style::new().fg(Color::Gray).add_modifier(Modifier::ITALIC),
+            syn_punct: Style::new().fg(Color::Cyan),
+            indent_guide: Style::new().fg(Color::Gray),
+            indent_guide_active: Style::new().fg(Color::LightCyan),
+            bracket_match: Style::new()
+                .fg(Color::Black)
+                .bg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD),
+            selection: Style::new().fg(Color::Black).bg(Color::Cyan),
+            cursor_secondary: Style::new()
+                .fg(Color::Black)
+                .bg(Color::LightCyan)
                 .add_modifier(Modifier::BOLD),
 
             key_hint: Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
@@ -324,6 +364,25 @@ impl ThemePalette {
             var_invalid: Style::new()
                 .fg(Color::White)
                 .bg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+
+            syn_key: Style::new().fg(Color::LightCyan),
+            syn_string: Style::new().fg(Color::LightGreen),
+            syn_number: Style::new().fg(Color::Yellow),
+            syn_bool_null: Style::new().fg(Color::LightMagenta),
+            syn_keyword: Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+            syn_comment: Style::new().fg(Color::Gray).add_modifier(Modifier::ITALIC),
+            syn_punct: Style::new().fg(Color::Cyan),
+            indent_guide: Style::new().fg(Color::Gray),
+            indent_guide_active: Style::new().fg(Color::LightCyan),
+            bracket_match: Style::new()
+                .fg(Color::Black)
+                .bg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD),
+            selection: Style::new().fg(Color::Black).bg(Color::Green),
+            cursor_secondary: Style::new()
+                .fg(Color::Black)
+                .bg(Color::LightCyan)
                 .add_modifier(Modifier::BOLD),
 
             key_hint: Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),

@@ -12,7 +12,9 @@ mod tree;
 mod tests;
 
 pub use stream::pretty_json_streamed;
-pub use tree::{FlatRow, FlatSeg, JsonNode, JsonTree, NodeKind, flatten_json, json_tree};
+pub use tree::{
+    FlatRow, FlatSeg, JsonNode, JsonSegKind, JsonTree, NodeKind, flatten_json, json_tree,
+};
 
 use std::fmt as stdfmt;
 

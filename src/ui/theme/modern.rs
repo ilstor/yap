@@ -98,6 +98,25 @@ impl ThemePalette {
                 .bg(ORANGE)
                 .add_modifier(Modifier::BOLD),
 
+            syn_key: Style::new().fg(BRIGHT),
+            syn_string: Style::new().fg(AMBER),
+            syn_number: Style::new().fg(GOLD).add_modifier(Modifier::BOLD),
+            syn_bool_null: Style::new().fg(ORANGE),
+            syn_keyword: Style::new().fg(BRIGHT).add_modifier(Modifier::BOLD),
+            syn_comment: Style::new().fg(DIM).add_modifier(Modifier::ITALIC),
+            syn_punct: Style::new().fg(DIM),
+            indent_guide: Style::new().fg(Color::Rgb(84, 54, 0)),
+            indent_guide_active: Style::new().fg(GOLD),
+            bracket_match: Style::new()
+                .fg(BG)
+                .bg(GOLD)
+                .add_modifier(Modifier::BOLD),
+            selection: Style::new().fg(BRIGHT).bg(Color::Rgb(76, 52, 6)),
+            cursor_secondary: Style::new()
+                .fg(BG)
+                .bg(AMBER)
+                .add_modifier(Modifier::BOLD),
+
             key_hint: Style::new().fg(BRIGHT).add_modifier(Modifier::BOLD),
             env_active: Style::new().fg(BRIGHT).add_modifier(Modifier::BOLD),
             secret_badge: Style::new().fg(ORANGE),
@@ -217,6 +236,25 @@ impl ThemePalette {
             var_invalid: Style::new()
                 .fg(FG)
                 .bg(RED)
+                .add_modifier(Modifier::BOLD),
+
+            syn_key: Style::new().fg(CYAN),
+            syn_string: Style::new().fg(YELLOW),
+            syn_number: Style::new().fg(PURPLE),
+            syn_bool_null: Style::new().fg(PURPLE),
+            syn_keyword: Style::new().fg(PINK),
+            syn_comment: Style::new().fg(COMMENT).add_modifier(Modifier::ITALIC),
+            syn_punct: Style::new().fg(FG),
+            indent_guide: Style::new().fg(CURRENT),
+            indent_guide_active: Style::new().fg(COMMENT),
+            bracket_match: Style::new()
+                .fg(YELLOW)
+                .bg(CURRENT)
+                .add_modifier(Modifier::BOLD),
+            selection: Style::new().fg(FG).bg(CURRENT),
+            cursor_secondary: Style::new()
+                .fg(BG)
+                .bg(CYAN)
                 .add_modifier(Modifier::BOLD),
 
             key_hint: Style::new().fg(CYAN),

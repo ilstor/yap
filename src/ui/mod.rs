@@ -6,6 +6,7 @@
 //! `render` is covered by a snapshot of what a terminal would receive.
 
 mod app;
+pub(crate) mod highlight;
 mod render;
 mod theme;
 

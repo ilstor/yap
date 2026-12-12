@@ -252,12 +252,26 @@ pub fn json_tree(body: &[u8], cfg: BudgetCfg) -> Result<JsonTree, String> {
     })
 }
 
+/// Semantic token classification for a [`FlatSeg`] in a flattened JSON tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonSegKind {
+    Default,
+    Key,
+    String,
+    Number,
+    Bool,
+    Null,
+    Punct,
+    Muted,
+}
+
 /// One rendered segment of a flattened line; `muted` segments get the UI's
 /// dim style (collapse summaries, elision notes).
 #[derive(Debug, Clone)]
 pub struct FlatSeg {
     pub text: String,
     pub muted: bool,
+    pub kind: JsonSegKind,
 }
 
 /// One rendered line of the collapsible view.
@@ -269,14 +283,22 @@ pub struct FlatRow {
     pub toggle: Option<(Vec<usize>, bool)>,
 }
 
-fn key_seg(node: &JsonNode) -> String {
-    match &node.key {
-        Some(key) => {
-            let mut s = serde_json::to_string(key).expect("serializing to a String is infallible");
-            s.push_str(": ");
-            s
-        }
-        None => String::new(),
+fn seg(text: String, kind: JsonSegKind) -> FlatSeg {
+    FlatSeg {
+        text,
+        muted: kind == JsonSegKind::Muted,
+        kind,
+    }
+}
+
+fn push_prefix(segs: &mut Vec<FlatSeg>, indent: &str, node: &JsonNode) {
+    if !indent.is_empty() {
+        segs.push(seg(indent.to_string(), JsonSegKind::Default));
+    }
+    if let Some(key) = &node.key {
+        let quoted = serde_json::to_string(key).expect("serializing to a String is infallible");
+        segs.push(seg(quoted, JsonSegKind::Key));
+        segs.push(seg(": ".to_string(), JsonSegKind::Punct));
     }
 }
 
@@ -308,13 +330,13 @@ pub fn flatten_json(tree: &JsonTree, collapsed: &HashSet<Vec<usize>>) -> Vec<Fla
             "elements"
         };
         out.push(FlatRow {
-            segs: vec![FlatSeg {
-                text: format!(
+            segs: vec![seg(
+                format!(
                     "… {} more {unit} elided — use `yap run … --out` for the full body",
                     format_count(tree.omitted_global)
                 ),
-                muted: true,
-            }],
+                JsonSegKind::Muted,
+            )],
             toggle: None,
         });
     }
@@ -339,48 +361,44 @@ fn walk_json(
     match node.kind {
         NodeKind::Object | NodeKind::Array if node.children.is_empty() && node.hidden == 0 => {
             // Empty containers stay inline: `{}` / `[]`, not collapsible.
-            let mut text = format!("{indent}{}{open}{close}", key_seg(node));
+            let mut segs = Vec::new();
+            push_prefix(&mut segs, &indent, node);
+            let mut brackets = format!("{open}{close}");
             if comma {
-                text.push(',');
+                brackets.push(',');
             }
-            out.push(FlatRow {
-                segs: vec![FlatSeg { text, muted: false }],
-                toggle: None,
-            });
+            segs.push(seg(brackets, JsonSegKind::Punct));
+            out.push(FlatRow { segs, toggle: None });
         }
         NodeKind::Object | NodeKind::Array => {
             if collapsed.contains(path.as_slice()) {
                 // One line only: the header carries the folded container's summary.
                 let count = node.children.len() + node.hidden;
-                let mut segs = vec![FlatSeg {
-                    text: format!("{indent}{}{open}", key_seg(node)),
-                    muted: false,
-                }];
+                let mut segs = Vec::new();
+                push_prefix(&mut segs, &indent, node);
+                segs.push(seg(open.to_string(), JsonSegKind::Punct));
                 if count > 0 {
-                    segs.push(FlatSeg {
-                        text: format!(" {} {} ", format_count(count), unit_of(node, count)),
-                        muted: true,
-                    });
+                    segs.push(seg(
+                        format!(" {} {} ", format_count(count), unit_of(node, count)),
+                        JsonSegKind::Muted,
+                    ));
                 }
                 let mut tail = close.to_string();
                 if comma {
                     tail.push(',');
                 }
-                segs.push(FlatSeg {
-                    text: tail,
-                    muted: false,
-                });
+                segs.push(seg(tail, JsonSegKind::Punct));
                 out.push(FlatRow {
                     segs,
                     toggle: Some((path.clone(), true)),
                 });
                 return;
             }
+            let mut open_segs = Vec::new();
+            push_prefix(&mut open_segs, &indent, node);
+            open_segs.push(seg(open.to_string(), JsonSegKind::Punct));
             out.push(FlatRow {
-                segs: vec![FlatSeg {
-                    text: format!("{indent}{}{open}", key_seg(node)),
-                    muted: false,
-                }],
+                segs: open_segs,
                 toggle: Some((path.clone(), false)),
             });
             let last = node.children.len().saturating_sub(1);
@@ -391,14 +409,14 @@ fn walk_json(
             }
             if node.hidden > 0 {
                 out.push(FlatRow {
-                    segs: vec![FlatSeg {
-                        text: format!(
+                    segs: vec![seg(
+                        format!(
                             "{indent}  … {} more {}",
                             format_count(node.hidden),
                             unit_of(node, node.hidden)
                         ),
-                        muted: true,
-                    }],
+                        JsonSegKind::Muted,
+                    )],
                     toggle: None,
                 });
             }
@@ -406,23 +424,31 @@ fn walk_json(
             if comma {
                 tail.push(',');
             }
+            let mut close_segs = Vec::new();
+            if !indent.is_empty() {
+                close_segs.push(seg(indent, JsonSegKind::Default));
+            }
+            close_segs.push(seg(tail, JsonSegKind::Punct));
             out.push(FlatRow {
-                segs: vec![FlatSeg {
-                    text: format!("{indent}{tail}"),
-                    muted: false,
-                }],
+                segs: close_segs,
                 toggle: None,
             });
         }
         _ => {
-            let mut text = format!("{indent}{}{}", key_seg(node), node.scalar);
+            let mut segs = Vec::new();
+            push_prefix(&mut segs, &indent, node);
+            let kind = match node.kind {
+                NodeKind::String => JsonSegKind::String,
+                NodeKind::Number => JsonSegKind::Number,
+                NodeKind::Bool => JsonSegKind::Bool,
+                NodeKind::Null => JsonSegKind::Null,
+                NodeKind::Object | NodeKind::Array => JsonSegKind::Default,
+            };
+            segs.push(seg(node.scalar.clone(), kind));
             if comma {
-                text.push(',');
+                segs.push(seg(",".to_string(), JsonSegKind::Punct));
             }
-            out.push(FlatRow {
-                segs: vec![FlatSeg { text, muted: false }],
-                toggle: None,
-            });
+            out.push(FlatRow { segs, toggle: None });
         }
     }
 }

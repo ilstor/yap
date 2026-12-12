@@ -477,3 +477,19 @@ fn singular_global_footer_uses_element() {
     assert!(text.contains("… 1 more element elided"), "{text}");
     assert!(!text.contains("more elements elided"), "{text}");
 }
+
+#[test]
+fn flatten_json_tags_segment_kinds_and_muted_flags() {
+    let input = r#"{"s":"x","n":42,"b":true,"z":null,"arr":[1,2],"obj":{"k":1},"e":{}}"#;
+    let tree = json_tree(input.as_bytes(), BudgetCfg::default()).unwrap();
+    let collapsed: HashSet<Vec<usize>> = [vec![5]].into_iter().collect();
+    let rows = flatten_json(&tree, &collapsed);
+    let kinds = |r: usize| rows[r].segs.iter().map(|s| (s.text.as_str(), s.kind, s.muted)).collect::<Vec<_>>();
+    assert_eq!(kinds(0), vec![("{", JsonSegKind::Punct, false)]);
+    assert_eq!(kinds(1), vec![("  ", JsonSegKind::Default, false), ("\"s\"", JsonSegKind::Key, false), (": ", JsonSegKind::Punct, false), ("\"x\"", JsonSegKind::String, false), (",", JsonSegKind::Punct, false)]);
+    assert_eq!(kinds(2)[3], ("42", JsonSegKind::Number, false));
+    assert_eq!(kinds(3)[3], ("true", JsonSegKind::Bool, false));
+    assert_eq!(kinds(4)[3], ("null", JsonSegKind::Null, false));
+    assert_eq!(kinds(9), vec![("  ", JsonSegKind::Default, false), ("\"obj\"", JsonSegKind::Key, false), (": ", JsonSegKind::Punct, false), ("{", JsonSegKind::Punct, false), (" 1 key ", JsonSegKind::Muted, true), ("},", JsonSegKind::Punct, false)]);
+    assert_eq!(kinds(10), vec![("  ", JsonSegKind::Default, false), ("\"e\"", JsonSegKind::Key, false), (": ", JsonSegKind::Punct, false), ("{}", JsonSegKind::Punct, false)]);
+}
