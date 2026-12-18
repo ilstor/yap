@@ -1,6 +1,5 @@
 use ratatui::Terminal;
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
-use ratatui::prelude::Color;
 
 use super::super::super::app::{App, EditMode, Pane};
 use super::super::super::theme::Theme;
@@ -97,7 +96,7 @@ fn collections_pane_collapses_and_expands_via_keyboard_and_mouse() {
 }
 
 #[test]
-fn norton_theme_renders_commander_blue_background_and_switches_via_modal_and_key() {
+fn neon_theme_renders_midnight_background_and_switches_via_modal_and_key() {
     let (mut app, dir) = app();
     assert_eq!(app.theme(), Theme::Default);
 
@@ -113,24 +112,24 @@ fn norton_theme_renders_commander_blue_background_and_switches_via_modal_and_key
 
     let (modal_text, modal_hit) = render_with_hit(&app, 110, 24);
     assert!(modal_text.contains("switch theme"), "{modal_text}");
-    assert!(modal_text.contains("norton"), "{modal_text}");
+    assert!(modal_text.contains("neon"), "{modal_text}");
     let modal_rects = modal_hit.theme_modal.clone().expect("theme modal hit map");
 
-    // Clicking `norton` (row 1) immediately switches the live screen theme!
+    // Clicking `neon` (row 1) immediately switches the live screen theme!
     app.handle_mouse(
         mouse_click(modal_rects.themes_inner.x + 2, modal_rects.themes_inner.y + 1),
         &modal_hit,
     );
     assert!(app.theme_picker_open());
     assert_eq!(app.theme_picker_cursor(), 1);
-    assert_eq!(app.theme(), Theme::Norton);
+    assert_eq!(app.theme(), Theme::Neon);
 
     // Cancelling with Esc restores the previous theme (`default`).
     app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
     assert!(!app.theme_picker_open());
     assert_eq!(app.theme(), Theme::Default);
 
-    // Re-open, select `norton`, and click `apply_button` to keep it.
+    // Re-open, select `neon`, and click `apply_button` to keep it.
     app.handle_mouse(
         mouse_click(hit.theme_badge.x + 2, hit.theme_badge.y),
         &hit,
@@ -144,8 +143,8 @@ fn norton_theme_renders_commander_blue_background_and_switches_via_modal_and_key
         &modal_hit,
     );
     assert!(!app.theme_picker_open());
-    assert_eq!(app.theme(), Theme::Norton);
-    assert_eq!(app.message(), Some("theme: norton"));
+    assert_eq!(app.theme(), Theme::Neon);
+    assert_eq!(app.message(), Some("theme: neon"));
 
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(110, 24)).unwrap();
     terminal
@@ -154,14 +153,15 @@ fn norton_theme_renders_commander_blue_background_and_switches_via_modal_and_key
         })
         .unwrap();
     let buffer = terminal.backend().buffer();
-    // Top bar uses cyan background, main panels use Norton blue background.
-    assert_eq!(buffer[(10, 0)].bg, Color::Cyan);
-    assert_eq!(buffer[(5, 5)].bg, Color::Blue);
+    let neon = Theme::Neon.palette();
+    // Top bar uses elevated bar bg, main panels use Neon midnight void background.
+    assert_eq!(buffer[(10, 0)].bg, neon.top_bar.bg.unwrap());
+    assert_eq!(buffer[(5, 5)].bg, neon.base.bg.unwrap());
 
-    // `Shift+T` still quick-cycles to the next theme (`borland`).
+    // `Shift+T` still quick-cycles to the next theme (`amber`).
     app.handle_key(KeyCode::Char('T'), KeyModifiers::SHIFT);
-    assert_eq!(app.theme(), Theme::Borland);
-    assert_eq!(app.message(), Some("theme: borland"));
+    assert_eq!(app.theme(), Theme::Amber);
+    assert_eq!(app.message(), Some("theme: amber"));
 
     std::fs::remove_dir_all(&dir).ok();
 }

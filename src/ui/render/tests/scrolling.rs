@@ -407,7 +407,7 @@ fn scrollbars_hide_when_fitting_and_render_and_drag_in_request_edit_and_response
     };
     let cached = format_response_body(&resp_record);
     app.finish_request_with_script_and_cache(resp_record, ScriptOutcome::default(), cached);
-    app.set_theme(Theme::Norton);
+    app.set_theme(Theme::Neon);
 
     let (resp_screen, hit_resp) = sync_draw(&mut app);
     let resp_sb = hit_resp

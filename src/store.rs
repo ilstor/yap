@@ -456,7 +456,7 @@ mod tests {
             workspace: Some(normalize_dir_path(&http_dir)),
             folder: Some("users".into()),
             env: Some("dev".into()),
-            theme: Some("norton".into()),
+            theme: Some("neon".into()),
         };
         store
             .save_dir_settings(&dir_first, &first_settings)

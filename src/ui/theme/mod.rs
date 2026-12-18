@@ -1,11 +1,9 @@
 //! Color themes for the terminal UI.
 //!
-//! `Theme::Default` preserves the original terminal-native palette; `Theme::Norton`
-//! reproduces classic Norton Commander 16-color DOS aesthetics (deep blue panels,
-//! cyan selection bars and borders, bright yellow accents).
+//! `Theme::Default` preserves the original terminal-native palette, alongside
+//! 24-bit RGB palettes (`Neon`, `Amber`, `Dracula`).
 
-mod classic;
-mod modern;
+mod palettes;
 
 use std::fmt;
 
@@ -16,17 +14,15 @@ use ratatui::style::{Color, Style};
 pub enum Theme {
     #[default]
     Default,
-    Norton,
-    Borland,
+    Neon,
     Amber,
     Dracula,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 5] = [
+    pub const ALL: [Theme; 4] = [
         Theme::Default,
-        Theme::Norton,
-        Theme::Borland,
+        Theme::Neon,
         Theme::Amber,
         Theme::Dracula,
     ];
@@ -35,12 +31,11 @@ impl Theme {
     pub fn parse(name: &str) -> Result<Self, String> {
         match name.trim().to_ascii_lowercase().as_str() {
             "default" => Ok(Self::Default),
-            "norton" | "nc" => Ok(Self::Norton),
-            "borland" | "turbo" | "turbo-pascal" | "tp" => Ok(Self::Borland),
+            "neon" => Ok(Self::Neon),
             "amber" | "amber-crt" | "crt" => Ok(Self::Amber),
             "dracula" => Ok(Self::Dracula),
             other => Err(format!(
-                "unknown theme '{other}'; expected one of: default, norton, borland, amber, dracula"
+                "unknown theme '{other}'; expected one of: default, neon, amber, dracula"
             )),
         }
     }
@@ -49,8 +44,7 @@ impl Theme {
     pub fn name(self) -> &'static str {
         match self {
             Self::Default => "default",
-            Self::Norton => "norton",
-            Self::Borland => "borland",
+            Self::Neon => "neon",
             Self::Amber => "amber",
             Self::Dracula => "dracula",
         }
@@ -60,8 +54,7 @@ impl Theme {
     pub fn description(self) -> &'static str {
         match self {
             Self::Default => "Terminal-native palette (default)",
-            Self::Norton => "Classic Norton Commander blue & cyan",
-            Self::Borland => "Borland Turbo Vision gray bars & blue",
+            Self::Neon => "Electric cyan, magenta & lime on midnight void",
             Self::Amber => "Monochrome P3 amber CRT phosphor",
             Self::Dracula => "Dracula dark purple, pink & cyan",
         }
@@ -77,8 +70,7 @@ impl Theme {
     pub fn palette(self) -> ThemePalette {
         match self {
             Self::Default => ThemePalette::default_theme(),
-            Self::Norton => ThemePalette::norton_theme(),
-            Self::Borland => ThemePalette::borland_theme(),
+            Self::Neon => ThemePalette::neon_theme(),
             Self::Amber => ThemePalette::amber_theme(),
             Self::Dracula => ThemePalette::dracula_theme(),
         }
@@ -203,32 +195,30 @@ mod tests {
     fn parse_theme_names_and_reject_unknown() {
         assert_eq!(Theme::parse("default"), Ok(Theme::Default));
         assert_eq!(Theme::parse("DEFAULT"), Ok(Theme::Default));
-        assert_eq!(Theme::parse("norton"), Ok(Theme::Norton));
-        assert_eq!(Theme::parse("NC"), Ok(Theme::Norton));
-        assert_eq!(Theme::parse("borland"), Ok(Theme::Borland));
-        assert_eq!(Theme::parse("turbo-pascal"), Ok(Theme::Borland));
+        assert_eq!(Theme::parse("neon"), Ok(Theme::Neon));
+        assert_eq!(Theme::parse("NEON"), Ok(Theme::Neon));
         assert_eq!(Theme::parse("amber"), Ok(Theme::Amber));
         assert_eq!(Theme::parse("amber-crt"), Ok(Theme::Amber));
         assert_eq!(Theme::parse("dracula"), Ok(Theme::Dracula));
+        assert!(Theme::parse("norton").is_err());
+        assert!(Theme::parse("borland").is_err());
         assert!(Theme::parse("solarized").is_err());
     }
 
     #[test]
     fn theme_cycles_through_all_themes() {
-        assert_eq!(Theme::Default.next(), Theme::Norton);
-        assert_eq!(Theme::Norton.next(), Theme::Borland);
-        assert_eq!(Theme::Borland.next(), Theme::Amber);
+        assert_eq!(Theme::Default.next(), Theme::Neon);
+        assert_eq!(Theme::Neon.next(), Theme::Amber);
         assert_eq!(Theme::Amber.next(), Theme::Dracula);
         assert_eq!(Theme::Dracula.next(), Theme::Default);
     }
 
     #[test]
-    fn norton_palette_uses_commander_blue_and_high_contrast_put() {
-        let palette = Theme::Norton.palette();
-        assert_eq!(palette.base.bg, Some(Color::Blue));
-        assert_eq!(palette.top_bar.bg, Some(Color::Cyan));
-        assert_eq!(palette.row_selected.bg, Some(Color::Cyan));
-        assert_eq!(palette.row_selected.fg, Some(Color::Black));
-        assert_ne!(palette.method_color("PUT"), Color::Blue);
+    fn neon_palette_uses_midnight_void_and_distinct_selection_and_brackets() {
+        let palette = Theme::Neon.palette();
+        assert_eq!(palette.base.bg, Some(Color::Rgb(11, 13, 24)));
+        assert_eq!(palette.top_bar.bg, Some(Color::Rgb(18, 22, 40)));
+        assert_ne!(palette.selection.bg, palette.bracket_match.bg);
+        assert_ne!(palette.cursor.bg, palette.cursor_secondary.bg);
     }
 }

@@ -64,14 +64,14 @@ A ready-to-explore sample collection lives in `examples/http-sample/` (18 reques
 
 ```sh
 yap                                         # starts the terminal UI by default
-yap ui [workspace-dir] [-e <env>] [--theme <default|norton|borland|amber|dracula>]
+yap ui [workspace-dir] [-e <env>] [--theme <default|neon|amber|dracula>]
 ```
 
 The TUI uses a Postman-style layout with both **keyboard** and **mouse** support:
 
 - **Top bar**: clickable `[◂]` / `[▸ collections]` sidebar toggle, workspace indicator,
-  clickable `[ Theme: … ]` badge opening the Theme Switcher modal (`default`, `norton`,
-  `borland`, `amber`, `dracula`; or set `YAP_THEME`), and clickable `[ Env: … ]` badge opening
+  clickable `[ Theme: … ]` badge opening the Theme Switcher modal (`default`, `neon`,
+  `amber`, `dracula`; or set `YAP_THEME`), and clickable `[ Env: … ]` badge opening
   the Environment Switcher & variable inspector modal (with masked `[private]` secrets).
 - **Collections sidebar** (collapsible): Norton-Commander-style directory navigation (`..` to
   go up, enter folders, `Space` to add a new folder / `.http` file / request), multi-file
@@ -110,7 +110,7 @@ The TUI uses a Postman-style layout with both **keyboard** and **mouse** support
 | `Ctrl+S` | Save edits back to the `.http` file (or JSON collection) |
 | `Ctrl+D` | Duplicate the selected request |
 | `e` / `E` | Cycle environment / open Environment Switcher modal (`s` toggles secrets) |
-| `T` | Cycle color theme (`default`, `norton`, `borland`, `amber`, `dracula`) |
+| `T` | Cycle color theme (`default`, `neon`, `amber`, `dracula`) |
 | `c` | Clear current response |
 | `/` | Filter requests (auto-expands sidebar if collapsed) |
 | `R` | Reload workspace files from disk |

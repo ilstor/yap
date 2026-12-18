@@ -661,7 +661,7 @@ fn opening_ui_does_not_save_settings_and_saved_dir_settings_stay_isolated() {
     // Launching TUI on a non-TTY fails before running and must NOT save settings on open.
     let mut cmd = scratch.command();
     cmd.current_dir(&project_first)
-        .args(["ui", "./src/http", "-e", "demo", "--theme", "norton"])
+        .args(["ui", "./src/http", "-e", "demo", "--theme", "neon"])
         .assert()
         .code(1);
 
@@ -678,7 +678,7 @@ fn opening_ui_does_not_save_settings_and_saved_dir_settings_stay_isolated() {
                 workspace: Some(yap::store::normalize_dir_path(&http_dir)),
                 folder: Some("users".into()),
                 env: Some("demo".into()),
-                theme: Some("norton".into()),
+                theme: Some("neon".into()),
             },
         )
         .unwrap();

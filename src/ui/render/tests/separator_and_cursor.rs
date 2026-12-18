@@ -13,7 +13,7 @@ use crate::model::{Body, BodyKind, BodyLang, Collection, Header, RequestDef, Res
 use crate::store::Store;
 
 #[test]
-fn pane_separator_renders_in_default_and_norton_themes_with_drag_highlight() {
+fn pane_separator_renders_in_default_and_neon_themes_with_drag_highlight() {
     let (mut app, dir) = app();
 
     let assert_theme_separator = |app: &mut App, theme: Theme| {
@@ -78,10 +78,10 @@ fn pane_separator_renders_in_default_and_norton_themes_with_drag_highlight() {
 
     assert_theme_separator(&mut app, Theme::Default);
 
-    // Switch to Norton theme.
-    app.set_theme(Theme::Norton);
-    assert_eq!(app.theme(), Theme::Norton);
-    assert_theme_separator(&mut app, Theme::Norton);
+    // Switch to Neon theme.
+    app.set_theme(Theme::Neon);
+    assert_eq!(app.theme(), Theme::Neon);
+    assert_theme_separator(&mut app, Theme::Neon);
 
     std::fs::remove_dir_all(&dir).ok();
 }

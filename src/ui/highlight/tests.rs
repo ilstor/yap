@@ -1,7 +1,6 @@
 use super::*;
 use crate::model::{BodyLang, Environment};
 use crate::ui::Theme;
-use ratatui::style::Color;
 
 fn env_with_user() -> Environment {
     let mut env = Environment::new("dev");
@@ -43,27 +42,6 @@ fn all_themes_define_distinct_readable_syntax_and_overlay_styles() {
         assert_ne!(p.selection, Style::default(), "{theme:?}");
         assert_ne!(p.cursor_secondary, Style::default(), "{theme:?}");
         assert_ne!(p.cursor, p.cursor_secondary, "{theme:?}");
-
-        if matches!(theme, Theme::Norton | Theme::Borland) {
-            for s in [
-                p.syn_key,
-                p.syn_string,
-                p.syn_number,
-                p.syn_bool_null,
-                p.syn_keyword,
-                p.syn_comment,
-                p.syn_punct,
-                p.indent_guide,
-                p.indent_guide_active,
-            ] {
-                assert_ne!(s.fg, Some(Color::Blue), "{theme:?} low contrast on blue bg");
-                assert_ne!(
-                    s.fg,
-                    Some(Color::DarkGray),
-                    "{theme:?} dark gray unreadable on blue bg"
-                );
-            }
-        }
     }
 }
 

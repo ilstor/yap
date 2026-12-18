@@ -402,9 +402,7 @@ pub(crate) struct RmArgs {
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 enum ThemeArg {
     Default,
-    Norton,
-    #[value(alias = "turbo")]
-    Borland,
+    Neon,
     #[value(alias = "amber-crt")]
     Amber,
     Dracula,
@@ -414,8 +412,7 @@ impl From<ThemeArg> for Theme {
     fn from(value: ThemeArg) -> Theme {
         match value {
             ThemeArg::Default => Theme::Default,
-            ThemeArg::Norton => Theme::Norton,
-            ThemeArg::Borland => Theme::Borland,
+            ThemeArg::Neon => Theme::Neon,
             ThemeArg::Amber => Theme::Amber,
             ThemeArg::Dracula => Theme::Dracula,
         }
@@ -1791,10 +1788,10 @@ mod tests {
     }
 
     #[test]
-    fn ui_theme_flag_parses_default_and_norton() {
-        let cli = Cli::try_parse_from(["yap", "ui", "--theme", "norton"]).unwrap();
+    fn ui_theme_flag_parses_default_and_neon() {
+        let cli = Cli::try_parse_from(["yap", "ui", "--theme", "neon"]).unwrap();
         match cli.command {
-            Some(Command::Ui(args)) => assert_eq!(args.theme, Some(ThemeArg::Norton)),
+            Some(Command::Ui(args)) => assert_eq!(args.theme, Some(ThemeArg::Neon)),
             _ => panic!("expected Ui command"),
         }
 
@@ -1841,7 +1838,7 @@ mod tests {
             .resolve_ui_options(UiArgs {
                 path: Some(PathBuf::from("./src/http")),
                 env: Some("dev".into()),
-                theme: Some(ThemeArg::Norton),
+                theme: Some(ThemeArg::Neon),
             })
             .unwrap();
         assert_eq!(store.load_dir_settings(&project_first).unwrap(), None);
@@ -1851,7 +1848,7 @@ mod tests {
         );
         assert_eq!(opts1.folder, None);
         assert_eq!(opts1.env.as_deref(), Some("dev"));
-        assert_eq!(opts1.theme, Theme::Norton);
+        assert_eq!(opts1.theme, Theme::Neon);
 
         // Inside the TUI: enter `users`, switch theme to Dracula, switch env to staging, then exit.
         let mut app1 = ui::build_app(&store, opts1).unwrap();
