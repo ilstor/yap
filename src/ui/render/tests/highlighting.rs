@@ -1,9 +1,11 @@
 use ratatui::Terminal;
-use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::prelude::Color;
 use ratatui::style::Style;
 
-use super::super::super::app::{App, EditMode, RequestTab};
+use super::super::super::app::{App, EditMode, MouseCursor, RequestTab};
 use super::super::super::theme::Theme;
 use super::draw;
 use super::{app, find_token_style, mouse_click, render_with_hit};
@@ -315,4 +317,132 @@ fn read_only_request_tabs_highlight_json_js_and_global_vars() {
     );
 
     std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn body_editor_mouse_drag_and_shift_click_select_json_from_opening_brace() {
+    let dir = std::env::temp_dir().join(format!("yap-ui-mousedrag-{}", uuid::Uuid::new_v4()));
+    let store = Store::at(&dir);
+    store.ensure_layout().unwrap();
+    let json = "{\n  \"name\": \"Ada\",\n  \"age\": 30\n}";
+    let mut col = Collection::new("demo");
+    let mut req = RequestDef::new("post", "POST", "https://api.test/users");
+    req.body = Some(Body {
+        lang: BodyLang::Json,
+        content: json.into(),
+    });
+    col.requests.push(req);
+    store.save_collection(&col).unwrap();
+
+    let mut app = App::load(&store, None).unwrap();
+    app.enter_dir("demo");
+    app.handle_key(KeyCode::Char('b'), KeyModifiers::NONE);
+
+    let (_, hit) = render_with_hit(&app, 120, 28);
+    let gutter = app.body_editor_gutter_width() as u16;
+    let text_x = hit.body_editor_inner.x + gutter;
+    let y0 = hit.body_editor_inner.y;
+
+    // Mouse down on `{` at (0, 0), drag down to after `}` on row 3, then mouse up.
+    app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: text_x,
+            row: y0,
+            modifiers: KeyModifiers::NONE,
+        },
+        &hit,
+    );
+    app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: text_x + 1,
+            row: y0 + 3,
+            modifiers: KeyModifiers::NONE,
+        },
+        &hit,
+    );
+    assert_eq!(app.mouse_cursor(&hit), MouseCursor::Text);
+    assert!(matches!(
+        app.edit_mode(),
+        EditMode::Body { editor, .. } if editor.copy_text().as_deref() == Some(json)
+    ));
+
+    // Selection renders distinctly on `{` in the Default theme (not confused with bracket_match).
+    let default_palette = Theme::Default.palette();
+    assert_ne!(default_palette.selection.bg, default_palette.bracket_match.bg);
+    let brace_rect = ratatui::layout::Rect {
+        x: text_x,
+        y: y0,
+        width: 1,
+        height: 1,
+    };
+    let (_, _, brace_style) =
+        find_char_cell_in_rect(&app, 120, 28, brace_rect, "{").expect("opening brace visible");
+    assert_eq!(brace_style.bg, default_palette.selection.bg);
+
+    // Mouse up ends drag while preserving selection.
+    app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: text_x + 1,
+            row: y0 + 3,
+            modifiers: KeyModifiers::NONE,
+        },
+        &hit,
+    );
+    assert!(matches!(
+        app.edit_mode(),
+        EditMode::Body { editor, .. } if editor.copy_text().as_deref() == Some(json)
+    ));
+
+    // Subsequent drag without pressing down does not change selection.
+    app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: text_x,
+            row: y0 + 1,
+            modifiers: KeyModifiers::NONE,
+        },
+        &hit,
+    );
+    assert!(matches!(
+        app.edit_mode(),
+        EditMode::Body { editor, .. } if editor.copy_text().as_deref() == Some(json)
+    ));
+
+    // Click `{` then Shift+Click end of line 1 to extend selection.
+    app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: text_x,
+            row: y0,
+            modifiers: KeyModifiers::NONE,
+        },
+        &hit,
+    );
+    app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: text_x,
+            row: y0,
+            modifiers: KeyModifiers::NONE,
+        },
+        &hit,
+    );
+    app.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: text_x + 20,
+            row: y0 + 1,
+            modifiers: KeyModifiers::SHIFT,
+        },
+        &hit,
+    );
+    assert!(matches!(
+        app.edit_mode(),
+        EditMode::Body { editor, .. } if editor.copy_text().as_deref() == Some("{\n  \"name\": \"Ada\",")
+    ));
+
+    std::fs::remove_dir_all(&dir).ok();
 }

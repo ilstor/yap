@@ -1,4 +1,4 @@
-use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use super::App;
 use super::hit_map::{HitMap, rect_contains};
@@ -123,17 +123,21 @@ impl App {
                     self.update_scrollbar_drag(row);
                 } else if self.dragging_separator {
                     self.update_split_from_row(row, hit.split_container);
+                } else if self.dragging_body_selection {
+                    self.update_body_selection_drag(col, row, hit);
                 }
                 return;
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 self.scrollbar_drag = None;
                 self.dragging_separator = false;
+                self.dragging_body_selection = false;
                 return;
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.scrollbar_drag = None;
                 self.dragging_separator = false;
+                self.dragging_body_selection = false;
             }
             _ => return,
         }
@@ -242,9 +246,14 @@ impl App {
                             let text_x = hit.body_editor_inner.x.saturating_add(gutter);
                             let target_col =
                                 editor.scroll_x() + (col.saturating_sub(text_x) as usize);
-                            editor.set_cursor(target_row, target_col);
+                            if event.modifiers.contains(KeyModifiers::SHIFT) {
+                                editor.extend_selection_to(target_row, target_col);
+                            } else {
+                                editor.set_cursor(target_row, target_col);
+                            }
                             editor.set_scroll_y(hit.body_editor_scroll);
                             self.body_editor_follow_cursor = true;
+                            self.dragging_body_selection = true;
                             if hit.body_editor_inner.height > 0 {
                                 self.body_editor_height = hit.body_editor_inner.height as usize;
                                 self.body_editor_text_width =
@@ -473,5 +482,37 @@ impl App {
                 }
             }
         }
+    }
+
+    fn update_body_selection_drag(&mut self, col: u16, row: u16, hit: &HitMap) {
+        let EditMode::Body { editor, .. } = &mut self.edit else {
+            self.dragging_body_selection = false;
+            return;
+        };
+        if editor.lines().is_empty() || hit.body_editor_inner.height == 0 {
+            return;
+        }
+        let line_count = editor.lines().len();
+        let inner = hit.body_editor_inner;
+        let cur_scroll = editor.scroll_y();
+        let target_row = if row < inner.y {
+            cur_scroll.saturating_sub(1)
+        } else if row >= inner.y.saturating_add(inner.height) {
+            (cur_scroll + inner.height as usize).min(line_count - 1)
+        } else {
+            (cur_scroll + (row - inner.y) as usize).min(line_count - 1)
+        };
+        let gutter = line_number_gutter_width(line_count) as u16;
+        let text_x = inner.x.saturating_add(gutter);
+        let target_col = if col < text_x {
+            editor.scroll_x().saturating_sub((text_x - col) as usize)
+        } else {
+            editor.scroll_x() + (col - text_x) as usize
+        };
+        editor.extend_selection_to(target_row, target_col);
+        self.body_editor_follow_cursor = true;
+        self.body_editor_height = inner.height as usize;
+        self.body_editor_text_width = (inner.width as usize).saturating_sub(gutter as usize);
+        editor.sync_viewport(self.body_editor_height, self.body_editor_text_width);
     }
 }

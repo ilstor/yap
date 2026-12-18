@@ -133,7 +133,8 @@ The TUI uses a Postman-style layout with both **keyboard** and **mouse** support
   placement, click **`Save`** (when dirty) to save, or click **`Send ▸`** to send.
 - Click Request/Response tabs, click Header rows to select and click again to edit,
   click empty-state prompts to add/edit, and click inside inline editors (`Url`, `Kv`, `Body`)
-  to position the cursor directly.
+  to position the cursor directly (click-and-drag or `Shift+click` inside the inline `Body`
+  editor to select text).
 - Click `[ Theme: … ]` to open the Theme Switcher modal with live preview, or click
   `[ Env: … ]` to open the Environment Switcher modal (click to preview, click again or
   `Enter apply` to apply, `s show/hide secrets`, `Esc close`).

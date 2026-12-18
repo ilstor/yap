@@ -118,6 +118,25 @@ impl BodyEditor {
         self.selections.normalize();
     }
 
+    pub fn move_doc_start(&mut self, extend: bool) {
+        self.history.break_coalescing();
+        let next = Position::new(0, 0);
+        for sel in self.selections.selections_mut() {
+            *sel = moved_selection(*sel, next, extend);
+        }
+        self.selections.normalize();
+    }
+
+    pub fn move_doc_end(&mut self, extend: bool) {
+        self.history.break_coalescing();
+        let last_row = self.lines.len().saturating_sub(1);
+        let next = Position::new(last_row, line_char_len(&self.lines[last_row]));
+        for sel in self.selections.selections_mut() {
+            *sel = moved_selection(*sel, next, extend);
+        }
+        self.selections.normalize();
+    }
+
     pub fn page_up(&mut self, step: usize, extend: bool) {
         self.history.break_coalescing();
         let step = step.max(1);
@@ -165,17 +184,27 @@ impl BodyEditor {
             .reset_single(Selection::caret(Position::new(clamped_row, clamped_col)));
     }
 
+    /// Extend the primary selection from its anchor to `(row, col)` (used by mouse drag and `Shift+Click`).
+    pub fn extend_selection_to(&mut self, row: usize, col: usize) {
+        self.history.break_coalescing();
+        let clamped_row = row.min(self.lines.len().saturating_sub(1));
+        let clamped_col = col.min(line_char_len(&self.lines[clamped_row]));
+        let anchor = self.selections.primary().anchor;
+        self.selections
+            .reset_single(Selection::new(anchor, Position::new(clamped_row, clamped_col)));
+    }
+
     pub fn select_next_occurrence(&mut self) -> Option<usize> {
         self.history.break_coalescing();
         let sels = self.selections.selections();
         if sels.len() == 1 && sels[0].is_empty() {
             let pos = sels[0].head;
-            let (start_col, end_col) = word_bounds_at(&self.lines[pos.row], pos.col)?;
-            let word_sel = Selection::new(
+            let (start_col, end_col) = initial_selection_bounds_at(&self.lines[pos.row], pos.col)?;
+            let initial_sel = Selection::new(
                 Position::new(pos.row, start_col),
                 Position::new(pos.row, end_col),
             );
-            self.selections.reset_single(word_sel);
+            self.selections.reset_single(initial_sel);
             return Some(1);
         }
 
@@ -370,25 +399,34 @@ fn step_word_right(lines: &[String], pos: Position) -> Position {
     Position::new(pos.row, col)
 }
 
-fn word_bounds_at(line: &str, col: usize) -> Option<(usize, usize)> {
+fn initial_selection_bounds_at(line: &str, col: usize) -> Option<(usize, usize)> {
     let chars: Vec<char> = line.chars().collect();
-    let idx = if col < chars.len() && is_word_char(chars[col]) {
-        col
+    if let Some(word_idx) = if col < chars.len() && is_word_char(chars[col]) {
+        Some(col)
     } else if col > 0 && col <= chars.len() && is_word_char(chars[col - 1]) {
-        col - 1
+        Some(col - 1)
     } else {
-        return None;
-    };
+        None
+    } {
+        let mut start = word_idx;
+        while start > 0 && is_word_char(chars[start - 1]) {
+            start -= 1;
+        }
+        let mut end = word_idx + 1;
+        while end < chars.len() && is_word_char(chars[end]) {
+            end += 1;
+        }
+        return Some((start, end));
+    }
 
-    let mut start = idx;
-    while start > 0 && is_word_char(chars[start - 1]) {
-        start -= 1;
+    // Allow starting selection on non-word punctuation tokens such as `{`, `[`, `"`, `:`, etc.
+    if col < chars.len() && classify_char(chars[col]) == CharClass::Punct {
+        return Some((col, col + 1));
     }
-    let mut end = idx + 1;
-    while end < chars.len() && is_word_char(chars[end]) {
-        end += 1;
+    if col > 0 && col <= chars.len() && classify_char(chars[col - 1]) == CharClass::Punct {
+        return Some((col - 1, col));
     }
-    Some((start, end))
+    None
 }
 
 fn pos_to_full_byte(lines: &[String], pos: Position) -> usize {

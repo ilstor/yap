@@ -372,6 +372,7 @@ impl App {
                 true
             }
             EditMode::Body { target, editor } => {
+                self.dragging_body_selection = false;
                 self.request_scroll = editor.scroll_y().min(u16::MAX as usize) as u16;
                 self.commit_text_edit(target, editor.text(), "body updated");
                 true

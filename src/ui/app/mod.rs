@@ -106,6 +106,7 @@ pub struct App {
     body_editor_follow_cursor: bool,
     clipboard: Box<dyn Clipboard>,
     scrollbar_drag: Option<ScrollbarDrag>,
+    dragging_body_selection: bool,
     editor_requested: bool,
     mouse_capture: bool,
     last_mouse_pos: Option<(u16, u16)>,
@@ -287,6 +288,7 @@ impl App {
             body_editor_follow_cursor: true,
             clipboard: Box::new(SystemClipboard::new()),
             scrollbar_drag: None,
+            dragging_body_selection: false,
             editor_requested: false,
             mouse_capture: true,
             last_mouse_pos: None,
@@ -365,6 +367,7 @@ impl App {
             Ok(()) => {
                 self.dirty.clear();
                 self.edit = EditMode::None;
+                self.dragging_body_selection = false;
                 self.header_cursor = 0;
                 self.env_index = current_env
                     .as_ref()

@@ -130,6 +130,38 @@ fn select_next_occurrence_wraps_skips_and_unselects_in_order() {
 }
 
 #[test]
+fn selection_can_start_from_json_brace_and_extend_freely() {
+    let json = "{\n  \"a\": {\n    \"x\": 1\n  }\n}";
+    let mut ed = BodyEditor::from_text(json, 2);
+
+    // Ctrl+G on opening `{` selects `{`, can match next `{`, and can extend freely.
+    ed.set_cursor(0, 0);
+    assert_eq!(ed.select_next_occurrence(), Some(1));
+    assert_eq!(ed.copy_text().as_deref(), Some("{"));
+    assert_eq!(ed.select_next_occurrence(), Some(2));
+    assert_eq!(ed.selection_count(), 2);
+    assert!(ed.unselect_last_occurrence());
+
+    // Extend from `{` to end of JSON document via Ctrl+Shift+End equivalent.
+    ed.move_doc_end(true);
+    assert_eq!(ed.copy_text().as_deref(), Some(json));
+
+    // extend_selection_to works forward from `{` and backward from `}`.
+    ed.set_cursor(0, 0);
+    ed.extend_selection_to(4, 1);
+    assert_eq!(ed.copy_text().as_deref(), Some(json));
+
+    ed.set_cursor(4, 1);
+    ed.extend_selection_to(0, 0);
+    assert_eq!(ed.copy_text().as_deref(), Some(json));
+
+    // move_doc_start with extend selects back to `{`.
+    ed.set_cursor(2, 4);
+    ed.move_doc_start(true);
+    assert_eq!(ed.copy_text().as_deref(), Some("{\n  \"a\": {\n    "));
+}
+
+#[test]
 fn adjacent_occurrences_stay_distinct_and_collapse_to_primary() {
     let mut ed = BodyEditor::from_text("aaaa", 2);
     ed.set_cursor(0, 0);

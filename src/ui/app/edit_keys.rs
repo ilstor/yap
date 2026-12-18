@@ -88,6 +88,7 @@ impl App {
 
                 if ctrl_only && matches!(code, KeyCode::Char('s' | 'S')) {
                     let content = editor.text();
+                    self.dragging_body_selection = false;
                     self.request_scroll = editor.scroll_y().min(u16::MAX as usize) as u16;
                     self.commit_text_edit(target, content, "body updated");
                     if target != TextTarget::Global {
@@ -115,6 +116,7 @@ impl App {
                         KeyCode::Esc => {
                             if !editor.collapse_to_primary() {
                                 let content = editor.text();
+                                self.dragging_body_selection = false;
                                 self.request_scroll =
                                     editor.scroll_y().min(u16::MAX as usize) as u16;
                                 self.commit_text_edit(target, content, "body updated");
@@ -251,8 +253,10 @@ fn handle_body_ctrl_key(
         }
         KeyCode::Left => editor.move_word_left(extend),
         KeyCode::Right => editor.move_word_right(extend),
-        KeyCode::Home => editor.move_home(extend),
-        KeyCode::End => editor.move_end(extend),
+        KeyCode::Up => editor.move_up(extend),
+        KeyCode::Down => editor.move_down(extend),
+        KeyCode::Home => editor.move_doc_start(extend),
+        KeyCode::End => editor.move_doc_end(extend),
         KeyCode::PageUp => editor.page_up(page_step, extend),
         KeyCode::PageDown => editor.page_down(page_step, extend),
         _ => {}

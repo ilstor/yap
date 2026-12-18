@@ -180,6 +180,7 @@ impl App {
                     self.note("mouse capture: on");
                 } else {
                     self.last_mouse_pos = None;
+                    self.dragging_body_selection = false;
                     self.note("mouse capture: off (terminal text selection enabled)");
                 }
             }

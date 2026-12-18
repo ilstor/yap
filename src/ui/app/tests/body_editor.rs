@@ -191,6 +191,43 @@ fn body_editor_selection_and_word_navigation_ctrl_and_alt() {
 }
 
 #[test]
+fn body_editor_selection_starts_from_opening_brace_with_keyboard_shortcuts() {
+    let json = "{\n  \"name\": \"Ada\",\n  \"nested\": {\n    \"ok\": true\n  }\n}";
+    let (mut app, dir) = app_with_body(json);
+    app_handle(&mut app, KeyCode::Char('b'));
+
+    // Ctrl+Home jumps to `(0, 0)` on `{`.
+    app.handle_key(KeyCode::Home, KeyModifiers::CONTROL);
+    assert!(matches!(
+        app.edit_mode(),
+        EditMode::Body { editor, .. } if (editor.row(), editor.col()) == (0, 0)
+    ));
+
+    // Ctrl+G on `{` starts selection on `{`, then Ctrl+Shift+Down extends across lines.
+    app.handle_key(KeyCode::Char('g'), KeyModifiers::CONTROL);
+    assert_eq!(app.message(), Some("1 selected"));
+    assert!(matches!(
+        app.edit_mode(),
+        EditMode::Body { editor, .. } if editor.copy_text().as_deref() == Some("{")
+    ));
+    app.handle_key(KeyCode::Down, KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+    assert!(matches!(
+        app.edit_mode(),
+        EditMode::Body { editor, .. } if editor.copy_text().as_deref() == Some("{\n ")
+    ));
+
+    // Ctrl+Shift+End extends selection all the way through closing `}`.
+    app.handle_key(KeyCode::End, KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+    assert!(matches!(
+        app.edit_mode(),
+        EditMode::Body { editor, .. } if editor.copy_text().as_deref() == Some(json)
+    ));
+
+    app_handle(&mut app, KeyCode::Esc);
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn handle_paste_supports_multiline_body_and_single_line_sanitized_inputs() {
     let (mut app, dir) = app_with_body("");
 

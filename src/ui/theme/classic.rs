@@ -98,7 +98,7 @@ impl ThemePalette {
                 .fg(Color::White)
                 .bg(Color::DarkGray)
                 .add_modifier(Modifier::BOLD),
-            selection: Style::new().fg(Color::White).bg(Color::DarkGray),
+            selection: Style::new().fg(Color::White).bg(Color::Blue),
             cursor_secondary: Style::new()
                 .fg(Color::Black)
                 .bg(Color::Cyan)

@@ -24,6 +24,9 @@ impl App {
         if self.scrollbar_drag.is_some() {
             return MouseCursor::Pointer;
         }
+        if self.dragging_body_selection {
+            return MouseCursor::Text;
+        }
 
         if self.env_picker_open {
             return self.modal_env_cursor(col, row, hit);
